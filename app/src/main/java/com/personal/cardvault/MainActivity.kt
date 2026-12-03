@@ -237,7 +237,11 @@ class MainActivity : FragmentActivity() {
         val apk = pendingInstallApk
         if (apk != null && apk.exists() && appUpdateManager.canRequestPackageInstalls()) {
             pendingInstallApk = null
-            startActivity(appUpdateManager.createInstallIntent(apk))
+            runCatching { startActivity(appUpdateManager.createInstallIntent(apk)) }
+                .onFailure {
+                    updateUiState = AppUpdateUiState.Error("无法调起系统安装界面")
+                    showUpdateDialog = true
+                }
         }
     }
 
@@ -1643,20 +1647,18 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun openNotificationSettings() {
-        startActivity(
-            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-                data = Uri.parse("package:$packageName")
-            },
-        )
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        runCatching { startActivity(intent) }
+            .onFailure { openAppInfo() }
     }
 
     private fun openAppInfo() {
-        startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.parse("package:$packageName")
-            },
-        )
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        runCatching { startActivity(intent) }
     }
 
     private fun handleCheckForUpdateClick() {
@@ -1760,7 +1762,11 @@ class MainActivity : FragmentActivity() {
             return
         }
         showUpdateDialog = false
-        startActivity(appUpdateManager.createInstallIntent(ready.apkFile))
+        runCatching { startActivity(appUpdateManager.createInstallIntent(ready.apkFile)) }
+            .onFailure {
+                updateUiState = AppUpdateUiState.Error("无法调起系统安装界面")
+                showUpdateDialog = true
+            }
     }
 }
 
