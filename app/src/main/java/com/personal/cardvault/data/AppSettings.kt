@@ -79,6 +79,16 @@ class AppSettings(context: Context) {
         get() = preferences.getString(KEY_VAULT_CARD_COVERS_JSON, "") ?: ""
         set(value) = preferences.edit().putString(KEY_VAULT_CARD_COVERS_JSON, value).apply()
 
+    /** Preferred in-app update download channel ("AUTO", "GHFAST", "GH_PROXY", "GHPROXY_NET", "DIRECT", "CUSTOM"). */
+    var updateMirrorChannel: String
+        get() = preferences.getString(KEY_UPDATE_MIRROR_CHANNEL, "AUTO") ?: "AUTO"
+        set(value) = preferences.edit().putString(KEY_UPDATE_MIRROR_CHANNEL, value).apply()
+
+    /** Optional user-provided GitHub mirror prefix URL when updateMirrorChannel == "CUSTOM". */
+    var customUpdateMirrorUrl: String
+        get() = preferences.getString(KEY_CUSTOM_UPDATE_MIRROR_URL, "") ?: ""
+        set(value) = preferences.edit().putString(KEY_CUSTOM_UPDATE_MIRROR_URL, value.trim()).apply()
+
     private companion object {
         const val PREFERENCES_NAME = "cardvault_settings"
         const val KEY_EARLY_REMINDER_ENABLED = "early_reminder_enabled"
@@ -93,5 +103,7 @@ class AppSettings(context: Context) {
         const val KEY_CARDFACE_SERVER_URL = "cardface_server_url"
         const val KEY_VAULT_CARD_ORDER = "vault_card_order"
         const val KEY_VAULT_CARD_COVERS_JSON = "vault_card_covers_json"
+        const val KEY_UPDATE_MIRROR_CHANNEL = "update_mirror_channel"
+        const val KEY_CUSTOM_UPDATE_MIRROR_URL = "custom_update_mirror_url"
     }
 }

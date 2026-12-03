@@ -1,6 +1,8 @@
 package com.personal.cardvault.ui.preview
 
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.foundation.clickable
+import kotlin.coroutines.cancellation.CancellationException
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -181,6 +183,13 @@ fun DebugPreviewHubScreen() {
             }
         } else {
             // 当前选中的全屏预览页（顶部带快捷返回悬浮胶囊）
+            PredictiveBackHandler(enabled = true) { progressFlow ->
+                try {
+                    progressFlow.collect { }
+                    selectedTarget = null
+                } catch (_: CancellationException) {
+                }
+            }
             Box(modifier = Modifier.fillMaxSize()) {
                 when (selectedTarget!!) {
                     PreviewTarget.EXPIRY_HOME_NORMAL -> {

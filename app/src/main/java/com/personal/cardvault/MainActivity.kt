@@ -17,12 +17,36 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import android.Manifest
+import androidx.activity.BackEventCompat
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.lerp
+import androidx.compose.ui.zIndex
 import androidx.fragment.app.FragmentActivity
+import kotlin.coroutines.cancellation.CancellationException
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -60,6 +84,12 @@ import com.personal.cardvault.ui.theme.CardVaultTheme
 import com.personal.cardvault.ui.theme.ThemeDarkMode
 import com.personal.cardvault.ui.theme.resolveDarkTheme
 import com.personal.cardvault.ui.screens.vault.VaultUiState
+import com.personal.cardvault.update.AppUpdateCheckResult
+import com.personal.cardvault.update.AppUpdateDownloadResult
+import com.personal.cardvault.update.AppUpdateManager
+import com.personal.cardvault.update.AppUpdateReleaseInfo
+import com.personal.cardvault.update.AppUpdateUiState
+import com.personal.cardvault.update.UpdateMirrorChannel
 import com.personal.cardvault.vault.BinInfo
 import com.personal.cardvault.vault.BinLookupEngine
 import com.personal.cardvault.vault.CardArtRepository
@@ -81,6 +111,9 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -137,6 +170,13 @@ class MainActivity : FragmentActivity() {
     private var backupRestoreError by mutableStateOf<String?>(null)
     private var backupRestoreReturnDestination: Destination = Destination.Settings
     private lateinit var vaultRestoreController: VaultRestoreController
+    private lateinit var appUpdateManager: AppUpdateManager
+    private var updateMirrorChannel by mutableStateOf(UpdateMirrorChannel.AUTO)
+    private var customUpdateMirrorUrl by mutableStateOf("")
+    private var updateUiState by mutableStateOf<AppUpdateUiState>(AppUpdateUiState.Idle)
+    private var showUpdateDialog by mutableStateOf(false)
+    private var updateJob: Job? = null
+    private var pendingInstallApk: java.io.File? = null
 
     private val openBackupDocument = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -191,6 +231,16 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private val requestUnknownAppSources = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val apk = pendingInstallApk
+        if (apk != null && apk.exists() && appUpdateManager.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            startActivity(appUpdateManager.createInstallIntent(apk))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -209,6 +259,9 @@ class MainActivity : FragmentActivity() {
         amoledDarkEnabled = appSettings.amoledDarkEnabled
         customSeedArgb = appSettings.customSeedArgb
         cardFaceServerUrl = appSettings.cardFaceServerUrl
+        updateMirrorChannel = UpdateMirrorChannel.fromNameOrDefault(appSettings.updateMirrorChannel)
+        customUpdateMirrorUrl = appSettings.customUpdateMirrorUrl
+        appUpdateManager = AppUpdateManager(applicationContext)
         vaultLayoutMode = runCatching {
             VaultCardLayoutMode.valueOf(appSettings.vaultLayoutMode)
         }.getOrDefault(VaultCardLayoutMode.WALLET_STACK)
@@ -388,10 +441,26 @@ class MainActivity : FragmentActivity() {
                 amoledDark = amoledDarkEnabled,
                 customSeedArgb = customSeedArgb,
             ) {
-                // 统一系统返回手势/物理返回键导航，避免在二级页面或轮播态误触直接退出应用
-                BackHandler(
-                    enabled = destinationState.value != Destination.Home,
-                ) {
+                val currentDest = destinationState.value
+                val backTarget = remember(currentDest, vaultLayoutMode, backupRestoreReturnDestination) {
+                    resolvePredictiveBackTarget(
+                        current = currentDest,
+                        layoutMode = vaultLayoutMode,
+                        backupRestoreReturnDestination = backupRestoreReturnDestination,
+                    )
+                }
+                val isBusyBlockingBack =
+                    (currentDest == Destination.BackupExport && backupExporting) ||
+                        (currentDest == Destination.BackupRestore && backupRestoreStage == RestoreStage.RESTORING)
+
+                val backScope = rememberCoroutineScope()
+                val backProgress = remember { Animatable(0f) }
+                var backSwipeEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+                var backTouchDeltaY by remember { mutableFloatStateOf(0f) }
+                var isPredictiveBackActive by remember { mutableStateOf(false) }
+                var backGestureGeneration by remember { mutableIntStateOf(0) }
+
+                fun commitBackNavigation() {
                     when (destinationState.value) {
                         Destination.Edit -> destinationState.value = Destination.Home
                         Destination.DeleteConfirm -> destinationState.value = Destination.Edit
@@ -425,8 +494,153 @@ class MainActivity : FragmentActivity() {
                         Destination.Home -> Unit
                     }
                 }
-                Surface {
-                    when (destinationState.value) {
+
+                // 导出或恢复进行中时拦截返回并提示，防止中断关键 I/O 流程
+                BackHandler(enabled = isBusyBlockingBack) {
+                    val msg = if (currentDest == Destination.BackupExport) {
+                        "备份导出进行中，请等待完成。"
+                    } else {
+                        "数据恢复进行中，请等待完成。"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                }
+
+                // 全量预测性返回手势（Predictive Back Gesture）：实时跟随手指进度预览底层目标页面，
+                // 在首页（Home）自动禁用以交还系统执行原生返回桌面动画。
+                PredictiveBackHandler(enabled = backTarget != null && !isBusyBlockingBack) { progressFlow ->
+                    val gen = ++backGestureGeneration
+                    var initialTouchY: Float? = null
+                    backTouchDeltaY = 0f
+                    try {
+                        progressFlow.collect { backEvent ->
+                            if (!isPredictiveBackActive) {
+                                isPredictiveBackActive = true
+                            }
+                            val startY = initialTouchY ?: backEvent.touchY.also { initialTouchY = it }
+                            backSwipeEdge = backEvent.swipeEdge
+                            backTouchDeltaY = backEvent.touchY - startY
+                            backProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
+                        }
+                        if (backProgress.value > 0.02f) {
+                            backProgress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
+                            )
+                        }
+                        commitBackNavigation()
+                        if (backGestureGeneration == gen) {
+                            backProgress.snapTo(0f)
+                            backTouchDeltaY = 0f
+                            isPredictiveBackActive = false
+                        }
+                    } catch (e: CancellationException) {
+                        if (isPredictiveBackActive) {
+                            backScope.launch {
+                                backProgress.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.85f,
+                                        stiffness = Spring.StiffnessMediumLow,
+                                    ),
+                                )
+                                if (backGestureGeneration == gen) {
+                                    backTouchDeltaY = 0f
+                                    isPredictiveBackActive = false
+                                }
+                            }
+                        }
+                        throw e
+                    }
+                }
+
+                androidx.compose.runtime.LaunchedEffect(currentDest, vaultLayoutMode) {
+                    if (isPredictiveBackActive) {
+                        backProgress.snapTo(0f)
+                        backTouchDeltaY = 0f
+                        isPredictiveBackActive = false
+                    }
+                }
+
+                val layers = if (isPredictiveBackActive && backTarget != null) {
+                    listOf(
+                        PredictiveBackLayer(
+                            destination = backTarget.destination,
+                            layoutMode = backTarget.layoutMode,
+                            isOutgoing = false,
+                            isUnderlay = true,
+                        ),
+                        PredictiveBackLayer(
+                            destination = currentDest,
+                            layoutMode = vaultLayoutMode,
+                            isOutgoing = true,
+                            isUnderlay = false,
+                        ),
+                    )
+                } else {
+                    listOf(
+                        PredictiveBackLayer(
+                            destination = currentDest,
+                            layoutMode = vaultLayoutMode,
+                            isOutgoing = false,
+                            isUnderlay = false,
+                        ),
+                    )
+                }
+
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        for (layer in layers) {
+                            key(layer.destination, layer.layoutMode) {
+                                val layerModifier = when {
+                                    layer.isOutgoing -> Modifier
+                                        .fillMaxSize()
+                                        .zIndex(1f)
+                                        .graphicsLayer {
+                                            val p = backProgress.value
+                                            val scale = lerp(1f, 0.88f, p)
+                                            val dir = if (backSwipeEdge == BackEventCompat.EDGE_LEFT) 1f else -1f
+                                            val maxShiftX = size.width * 0.08f
+                                            val maxShiftY = size.height * 0.06f
+                                            translationX = dir * maxShiftX * p
+                                            translationY = (backTouchDeltaY * 0.18f * p).coerceIn(-maxShiftY, maxShiftY)
+                                            scaleX = scale
+                                            scaleY = scale
+                                            if (p > 0.004f) {
+                                                shadowElevation = 18.dp.toPx() * (1f - p * 0.35f)
+                                                shape = RoundedCornerShape(lerp(0f, 28f, (p * 4f).coerceIn(0f, 1f)).dp)
+                                                clip = true
+                                            }
+                                        }
+                                    layer.isUnderlay -> Modifier
+                                        .fillMaxSize()
+                                        .zIndex(0f)
+                                        .graphicsLayer {
+                                            val p = backProgress.value
+                                            val s = lerp(0.95f, 1f, p)
+                                            scaleX = s
+                                            scaleY = s
+                                        }
+                                        .drawWithContent {
+                                            drawContent()
+                                            val scrimAlpha = (1f - backProgress.value) * 0.16f
+                                            if (scrimAlpha > 0.002f) {
+                                                drawRect(Color.Black.copy(alpha = scrimAlpha))
+                                            }
+                                        }
+                                        .pointerInput(Unit) {
+                                            awaitPointerEventScope {
+                                                while (true) {
+                                                    val event = awaitPointerEvent()
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            }
+                                        }
+                                    else -> Modifier
+                                        .fillMaxSize()
+                                        .zIndex(1f)
+                                }
+                                Box(modifier = layerModifier) {
+                                    when (layer.destination) {
                         Destination.Home -> ExpiryHomeScreen(
                             expiredItems = homeState.expiredItems,
                             dueSoonItems = homeState.dueSoonItems,
@@ -506,9 +720,10 @@ class MainActivity : FragmentActivity() {
                         Destination.Vault -> VaultScreen(
                             state = vaultUiState,
                             cards = vaultCards,
-                            layoutMode = vaultLayoutMode,
+                            layoutMode = layer.layoutMode,
                             focusedCardId = vaultFocusedCardId,
                             hasSecureScreenLock = vaultHasSecureScreenLock,
+                            enableMotionEffects = !layer.isUnderlay,
                             onCreateVault = vaultCreationController::create,
                             onUnlock = vaultSessionController::unlock,
                             onLock = vaultSessionController::lock,
@@ -604,6 +819,7 @@ class MainActivity : FragmentActivity() {
                                     artBitmap = cardArtCache[card.payload.artFileName],
                                     isNumberMasked = vaultNumberMasked,
                                     isCvvMasked = vaultCvvMasked,
+                                    enableMotionEffects = !layer.isUnderlay,
                                     onToggleNumberMask = { vaultNumberMasked = !vaultNumberMasked },
                                     onToggleCvvMask = { vaultCvvMasked = !vaultCvvMasked },
                                     onCopyNumber = { vaultClipboardController.copy(card.payload.number) },
@@ -752,6 +968,10 @@ class MainActivity : FragmentActivity() {
                             securityLevel = vaultSecurityLevel.displayName,
                             appVersion = appVersionName(),
                             cardFaceServerUrl = cardFaceServerUrl,
+                            updateUiState = updateUiState,
+                            showUpdateDialog = showUpdateDialog,
+                            updateMirrorChannel = updateMirrorChannel,
+                            customUpdateMirrorUrl = customUpdateMirrorUrl,
                             onEarlyReminderChange = { enabled ->
                                 appSettings.earlyReminderEnabled = enabled
                                 earlyReminderEnabled = enabled
@@ -784,6 +1004,17 @@ class MainActivity : FragmentActivity() {
                                 appSettings.cardFaceServerUrl = url
                                 cardFaceServerUrl = url
                             },
+                            onCheckForUpdate = ::handleCheckForUpdateClick,
+                            onStartUpdateDownload = ::startUpdateDownload,
+                            onInstallReadyUpdate = ::installReadyUpdate,
+                            onDismissUpdateDialog = { showUpdateDialog = false },
+                            onCancelUpdateDownload = ::cancelUpdateDownload,
+                            onUpdateMirrorChannelChange = { channel, customUrl ->
+                                updateMirrorChannel = channel
+                                customUpdateMirrorUrl = customUrl
+                                appSettings.updateMirrorChannel = channel.name
+                                appSettings.customUpdateMirrorUrl = customUrl
+                            },
                             onRequestNotificationPermission = ::openNotificationSettings,
                             onOpenAppInfo = ::openAppInfo,
                             onExportBackupClick = {
@@ -796,6 +1027,10 @@ class MainActivity : FragmentActivity() {
                             },
                             onTabSelected = { tab -> destinationState.value = tab.toDestination() },
                         )
+                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -823,6 +1058,16 @@ class MainActivity : FragmentActivity() {
         notificationPermissionGranted = hasNotificationPermission()
         vaultHasSecureScreenLock = getSystemService(android.app.KeyguardManager::class.java)
             ?.isDeviceSecure == true
+    }
+
+    override fun onDestroy() {
+        updateJob?.cancel()
+        updateJob = null
+        vaultDeletionConfirmDialog?.dismiss()
+        vaultDeletionConfirmDialog = null
+        vaultResetConfirmDialog?.dismiss()
+        vaultResetConfirmDialog = null
+        super.onDestroy()
     }
 
     private fun selectBackupExportLocation() {
@@ -1076,10 +1321,7 @@ class MainActivity : FragmentActivity() {
         if (missingArtFiles.isEmpty()) return
 
         lifecycleScope.launch {
-            val loaded = mutableMapOf<String, ImageBitmap>()
-            for (fileName in missingArtFiles) {
-                cardArtRepository.loadLocalArt(fileName)?.let { loaded[fileName] = it }
-            }
+            val loaded = loadArtFilesParallel(missingArtFiles)
             if (loaded.isNotEmpty()) {
                 cardArtCache = cardArtCache + loaded
                 if (vaultUiState == VaultUiState.LOCKED) {
@@ -1109,11 +1351,13 @@ class MainActivity : FragmentActivity() {
                 cardType = card.payload.cardType,
             )
         }
-        runCatching {
-            appSettings.vaultCardCoversJson = Json.encodeToString(
-                ListSerializer(VaultCardCover.serializer()),
-                covers,
-            )
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                appSettings.vaultCardCoversJson = Json.encodeToString(
+                    ListSerializer(VaultCardCover.serializer()),
+                    covers,
+                )
+            }
         }
 
         val rank = appSettings.vaultCardOrder.withIndex().associate { (idx, id) -> id to idx }
@@ -1149,10 +1393,7 @@ class MainActivity : FragmentActivity() {
         if (missingArtFiles.isEmpty()) return
 
         lifecycleScope.launch {
-            val loaded = mutableMapOf<String, ImageBitmap>()
-            for (fileName in missingArtFiles) {
-                cardArtRepository.loadLocalArt(fileName)?.let { loaded[fileName] = it }
-            }
+            val loaded = loadArtFilesParallel(missingArtFiles)
             if (loaded.isNotEmpty()) {
                 cardArtCache = cardArtCache + loaded
                 if (vaultUiState == VaultUiState.UNLOCKED) {
@@ -1161,6 +1402,15 @@ class MainActivity : FragmentActivity() {
             }
         }
     }
+
+    private suspend fun loadArtFilesParallel(fileNames: List<String>): Map<String, ImageBitmap> =
+        coroutineScope {
+            fileNames.map { fileName ->
+                async(Dispatchers.IO) {
+                    cardArtRepository.loadLocalArt(fileName)?.let { fileName to it }
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
 
     private fun beginCardEdit(id: Int?, payload: CardPayload) {
         editingVaultCardId = id
@@ -1408,6 +1658,110 @@ class MainActivity : FragmentActivity() {
             },
         )
     }
+
+    private fun handleCheckForUpdateClick() {
+        when (val current = updateUiState) {
+            is AppUpdateUiState.Available,
+            is AppUpdateUiState.Downloading,
+            is AppUpdateUiState.ReadyToInstall,
+            -> {
+                showUpdateDialog = true
+                return
+            }
+            AppUpdateUiState.Checking -> return
+            AppUpdateUiState.Idle,
+            is AppUpdateUiState.UpToDate,
+            is AppUpdateUiState.Error,
+            -> Unit
+        }
+        updateJob?.cancel()
+        updateUiState = AppUpdateUiState.Checking
+        updateJob = lifecycleScope.launch {
+            when (
+                val result = appUpdateManager.checkForUpdate(
+                    channel = updateMirrorChannel,
+                    customMirrorPrefix = customUpdateMirrorUrl,
+                )
+            ) {
+                is AppUpdateCheckResult.Available -> {
+                    updateUiState = AppUpdateUiState.Available(result.info)
+                    showUpdateDialog = true
+                }
+                AppUpdateCheckResult.UpToDate -> {
+                    updateUiState = AppUpdateUiState.UpToDate(appVersionName())
+                    Toast.makeText(this@MainActivity, "当前已是最新版本", Toast.LENGTH_SHORT).show()
+                }
+                is AppUpdateCheckResult.Error -> {
+                    updateUiState = AppUpdateUiState.Error(result.message)
+                    showUpdateDialog = true
+                }
+            }
+        }
+    }
+
+    private fun startUpdateDownload(info: AppUpdateReleaseInfo) {
+        updateJob?.cancel()
+        updateUiState = AppUpdateUiState.Downloading(
+            info = info,
+            progressPercent = 0,
+            downloadedBytes = 0L,
+            totalBytes = info.fileSizeBytes ?: -1L,
+        )
+        showUpdateDialog = true
+        updateJob = lifecycleScope.launch {
+            val result = appUpdateManager.downloadAndVerifyUpdate(
+                info = info,
+                channel = updateMirrorChannel,
+                customMirrorPrefix = customUpdateMirrorUrl,
+                onProgress = { pct, downloaded, total ->
+                    lifecycleScope.launch(Dispatchers.Main) {
+                        if (updateUiState is AppUpdateUiState.Downloading) {
+                            updateUiState = AppUpdateUiState.Downloading(
+                                info = info,
+                                progressPercent = pct,
+                                downloadedBytes = downloaded,
+                                totalBytes = total,
+                            )
+                        }
+                    }
+                },
+            )
+            when (result) {
+                is AppUpdateDownloadResult.Verified -> {
+                    updateUiState = AppUpdateUiState.ReadyToInstall(info, result.apkFile)
+                    showUpdateDialog = true
+                }
+                is AppUpdateDownloadResult.Failed -> {
+                    updateUiState = AppUpdateUiState.Error(result.message)
+                    showUpdateDialog = true
+                }
+            }
+        }
+    }
+
+    private fun cancelUpdateDownload() {
+        updateJob?.cancel()
+        updateJob = null
+        appUpdateManager.clearCachedUpdates()
+        showUpdateDialog = false
+        updateUiState = AppUpdateUiState.Idle
+    }
+
+    private fun installReadyUpdate() {
+        val ready = updateUiState as? AppUpdateUiState.ReadyToInstall ?: return
+        if (!ready.apkFile.exists()) {
+            updateUiState = AppUpdateUiState.Error("安装包缓存已失效，请重新下载")
+            return
+        }
+        if (!appUpdateManager.canRequestPackageInstalls()) {
+            pendingInstallApk = ready.apkFile
+            Toast.makeText(this, "请先允许「安装未知应用」权限", Toast.LENGTH_SHORT).show()
+            requestUnknownAppSources.launch(appUpdateManager.createUnknownAppSourcesIntent())
+            return
+        }
+        showUpdateDialog = false
+        startActivity(appUpdateManager.createInstallIntent(ready.apkFile))
+    }
 }
 
 /** Result of trying to remove the exact, unfinished SAF document selected for export. */
@@ -1508,7 +1862,7 @@ private fun VaultKekSecurityLevel.toVaultSecurityLevel(): VaultSecurityLevel = w
     VaultKekSecurityLevel.UNKNOWN -> VaultSecurityLevel.UNKNOWN
 }
 
-private sealed interface Destination {
+internal sealed interface Destination {
     data object Home : Destination
     data object Edit : Destination
     data object DeleteConfirm : Destination
@@ -1518,6 +1872,40 @@ private sealed interface Destination {
     data object Settings : Destination
     data object BackupExport : Destination
     data object BackupRestore : Destination
+}
+
+internal data class BackNavigationTarget(
+    val destination: Destination,
+    val layoutMode: VaultCardLayoutMode,
+)
+
+private data class PredictiveBackLayer(
+    val destination: Destination,
+    val layoutMode: VaultCardLayoutMode,
+    val isOutgoing: Boolean,
+    val isUnderlay: Boolean,
+)
+
+internal fun resolvePredictiveBackTarget(
+    current: Destination,
+    layoutMode: VaultCardLayoutMode,
+    backupRestoreReturnDestination: Destination,
+): BackNavigationTarget? = when (current) {
+    Destination.Home -> null
+    Destination.Edit -> BackNavigationTarget(Destination.Home, layoutMode)
+    Destination.DeleteConfirm -> BackNavigationTarget(Destination.Edit, layoutMode)
+    Destination.CardDetail -> BackNavigationTarget(Destination.Vault, layoutMode)
+    Destination.CardEdit -> BackNavigationTarget(Destination.Vault, layoutMode)
+    Destination.BackupExport -> BackNavigationTarget(Destination.Settings, layoutMode)
+    Destination.BackupRestore -> BackNavigationTarget(backupRestoreReturnDestination, layoutMode)
+    Destination.Vault -> {
+        if (layoutMode != VaultCardLayoutMode.WALLET_STACK) {
+            BackNavigationTarget(Destination.Vault, VaultCardLayoutMode.WALLET_STACK)
+        } else {
+            BackNavigationTarget(Destination.Home, layoutMode)
+        }
+    }
+    Destination.Settings -> BackNavigationTarget(Destination.Home, layoutMode)
 }
 
 @androidx.compose.runtime.Composable

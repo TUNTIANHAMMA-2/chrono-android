@@ -16,12 +16,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -29,6 +32,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import com.personal.cardvault.update.AppUpdateReleaseInfo
+import com.personal.cardvault.update.AppUpdateUiState
+import com.personal.cardvault.update.UpdateMirrorChannel
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +84,10 @@ fun SettingsScreen(
     securityLevel: String = "StrongBox", // StrongBox / TEE / 软件 / 保险箱尚未建立
     appVersion: String = "1.0",
     cardFaceServerUrl: String = "",
+    updateUiState: AppUpdateUiState = AppUpdateUiState.Idle,
+    showUpdateDialog: Boolean = false,
+    updateMirrorChannel: UpdateMirrorChannel = UpdateMirrorChannel.AUTO,
+    customUpdateMirrorUrl: String = "",
     selectedTab: NavTab = NavTab.SETTINGS,
     onEarlyReminderChange: (Boolean) -> Unit = {},
     onHideNameOnLockScreenChange: (Boolean) -> Unit = {},
@@ -87,6 +97,12 @@ fun SettingsScreen(
     onAmoledDarkChange: (Boolean) -> Unit = {},
     onCustomSeedChange: (Int) -> Unit = {},
     onCardFaceServerUrlChange: ((String) -> Unit)? = null,
+    onCheckForUpdate: (() -> Unit)? = null,
+    onStartUpdateDownload: ((AppUpdateReleaseInfo) -> Unit)? = null,
+    onInstallReadyUpdate: (() -> Unit)? = null,
+    onDismissUpdateDialog: () -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onUpdateMirrorChannelChange: ((UpdateMirrorChannel, String) -> Unit)? = null,
     onRequestNotificationPermission: () -> Unit = {},
     onOpenAppInfo: () -> Unit = {},
     onExportBackupClick: () -> Unit = {},
@@ -510,6 +526,313 @@ fun SettingsScreen(
                             )
                         }
                     }
+
+                    if (onCheckForUpdate != null) {
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                        val updateSubtitle = when (updateUiState) {
+                            AppUpdateUiState.Idle -> "GitHub 与国内镜像源"
+                            AppUpdateUiState.Checking -> "正在检查更新..."
+                            is AppUpdateUiState.UpToDate -> "当前已是最新版本"
+                            is AppUpdateUiState.Available -> "发现新版本 v${updateUiState.info.versionName}"
+                            is AppUpdateUiState.Downloading -> {
+                                val pctText = updateUiState.progressPercent?.let { " $it%" } ?: ""
+                                "正在下载更新$pctText"
+                            }
+                            is AppUpdateUiState.ReadyToInstall -> "新版本已就绪，点击安装"
+                            is AppUpdateUiState.Error -> updateUiState.message
+                        }
+                        val isBusy = updateUiState is AppUpdateUiState.Checking ||
+                            updateUiState is AppUpdateUiState.Downloading
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = updateUiState !is AppUpdateUiState.Checking) {
+                                    onCheckForUpdate()
+                                }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "检查更新",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = updateSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (updateUiState is AppUpdateUiState.Error) {
+                                        MaterialTheme.colorScheme.error
+                                    } else if (updateUiState is AppUpdateUiState.Available ||
+                                        updateUiState is AppUpdateUiState.ReadyToInstall
+                                    ) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            if (isBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = CardVaultIcons.ChevronRight,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    if (onUpdateMirrorChannelChange != null) {
+                        var showMirrorDialog by remember { mutableStateOf(false) }
+                        var draftChannel by remember(updateMirrorChannel) { mutableStateOf(updateMirrorChannel) }
+                        var draftCustomMirror by remember(customUpdateMirrorUrl) { mutableStateOf(customUpdateMirrorUrl) }
+
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    draftChannel = updateMirrorChannel
+                                    draftCustomMirror = customUpdateMirrorUrl
+                                    showMirrorDialog = true
+                                }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "更新下载源",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                val channelSummary = if (
+                                    updateMirrorChannel == UpdateMirrorChannel.CUSTOM &&
+                                    customUpdateMirrorUrl.isNotBlank()
+                                ) {
+                                    customUpdateMirrorUrl
+                                } else {
+                                    updateMirrorChannel.label
+                                }
+                                Text(
+                                    text = channelSummary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = CardVaultIcons.ChevronRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (showMirrorDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showMirrorDialog = false },
+                                title = { Text("更新下载源") },
+                                text = {
+                                    Column(
+                                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        UpdateMirrorChannel.entries.forEach { option ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { draftChannel = option }
+                                                    .padding(vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                RadioButton(
+                                                    selected = draftChannel == option,
+                                                    onClick = { draftChannel = option }
+                                                )
+                                                Column(modifier = Modifier.weight(1f).padding(start = 6.dp)) {
+                                                    Text(
+                                                        text = option.label,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                    Text(
+                                                        text = option.description,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (draftChannel == UpdateMirrorChannel.CUSTOM) {
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            OutlinedTextField(
+                                                value = draftCustomMirror,
+                                                onValueChange = { draftCustomMirror = it },
+                                                label = { Text("镜像前缀地址") },
+                                                placeholder = { Text("https://ghfast.top/") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    TextButton(
+                                        onClick = {
+                                            onUpdateMirrorChannelChange(draftChannel, draftCustomMirror.trim())
+                                            showMirrorDialog = false
+                                        }
+                                    ) {
+                                        Text("保存")
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { showMirrorDialog = false }) {
+                                        Text("取消")
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showUpdateDialog) {
+                when (val state = updateUiState) {
+                    is AppUpdateUiState.Available -> {
+                        AlertDialog(
+                            onDismissRequest = onDismissUpdateDialog,
+                            title = { Text("发现新版本 v${state.info.versionName}") },
+                            text = {
+                                Column(
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val sizeMb = state.info.fileSizeBytes?.takeIf { it > 0L }?.let { bytes ->
+                                        String.format("%.2f MB", bytes / (1024f * 1024f))
+                                    }
+                                    if (sizeMb != null) {
+                                        Text(
+                                            text = "安装包大小：$sizeMb · 更新将完整保留现有数据",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "更新将完整保留现有事项与卡包数据",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = state.info.releaseNotes.ifBlank { "包含性能与稳定性优化。" },
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { onStartUpdateDownload?.invoke(state.info) }) {
+                                    Text("立即下载")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = onDismissUpdateDialog) {
+                                    Text("暂不更新")
+                                }
+                            }
+                        )
+                    }
+                    is AppUpdateUiState.Downloading -> {
+                        AlertDialog(
+                            onDismissRequest = {},
+                            title = { Text("正在下载更新") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (state.progressPercent != null) {
+                                        LinearProgressIndicator(
+                                            progress = { (state.progressPercent / 100f).coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Text(
+                                            text = "已下载 ${state.progressPercent}%",
+                                            style = MaterialTheme.typography.bodySmall.tnum,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                        val downloadedMb = String.format("%.2f MB", state.downloadedBytes / (1024f * 1024f))
+                                        Text(
+                                            text = "正在下载（$downloadedMb）...",
+                                            style = MaterialTheme.typography.bodySmall.tnum,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {},
+                            dismissButton = {
+                                TextButton(onClick = onCancelUpdateDownload) {
+                                    Text("取消")
+                                }
+                            }
+                        )
+                    }
+                    is AppUpdateUiState.ReadyToInstall -> {
+                        AlertDialog(
+                            onDismissRequest = onDismissUpdateDialog,
+                            title = { Text("更新已准备就绪") },
+                            text = {
+                                Text(
+                                    text = "新版本 v${state.info.versionName} 已准备就绪，点击「立即安装」即可保留全部数据覆盖升级。",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { onInstallReadyUpdate?.invoke() }) {
+                                    Text("立即安装")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = onDismissUpdateDialog) {
+                                    Text("稍后")
+                                }
+                            }
+                        )
+                    }
+                    is AppUpdateUiState.Error -> {
+                        AlertDialog(
+                            onDismissRequest = onDismissUpdateDialog,
+                            title = { Text("更新检查未完成") },
+                            text = {
+                                Text(
+                                    text = state.message,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { onCheckForUpdate?.invoke() }) {
+                                    Text("重试")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = onDismissUpdateDialog) {
+                                    Text("关闭")
+                                }
+                            }
+                        )
+                    }
+                    else -> Unit
                 }
             }
 

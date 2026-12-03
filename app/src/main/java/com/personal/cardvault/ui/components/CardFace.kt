@@ -35,12 +35,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -176,7 +179,9 @@ fun FlippableCardFace(
     initialFlipped: Boolean = false,
     flipped: Boolean? = null,
     onFlippedChange: ((Boolean) -> Unit)? = null,
-    onClick: (() -> Unit)? = null
+    onClick: (() -> Unit)? = null,
+    dimAmountProvider: (() -> Float)? = null,
+    elevationScaleProvider: (() -> Float)? = null
 ) {
     val scope = rememberCoroutineScope()
     val flipAnim = remember(initialFlipped) { Animatable(if (flipped ?: initialFlipped) 180f else 0f) }
@@ -337,93 +342,92 @@ fun FlippableCardFace(
         Modifier
     }
 
-    val rawAngle = flipAnim.value + peekAnim.value
-    val showingBack = isBackAngle(rawAngle)
-    // 翻转过程自带自然扫光与磨砂高光，配合陀螺仪/重力实时视差角驱动卡面高光与全息镭射反光
-    val flipGlint = sin(rawAngle * (PI / 180.0)).toFloat()
-    val lightX = ((if (enableGyroTilt) gyroTilt.roll else 0f) + flipGlint * 0.82f).coerceIn(-1.2f, 1.2f)
-    val lightY = (if (enableGyroTilt) gyroTilt.pitch else 0f).coerceIn(-1f, 1f)
-    val dynamicLightingActive = enableGyroTilt || abs(flipGlint) > 0.02f
-    val gyroRotY = if (enableGyroTilt) gyroTilt.roll * 14f else 0f
-    val gyroRotX = if (enableGyroTilt) -gyroTilt.pitch * 11f else 0f
+    val showingBack by remember {
+        derivedStateOf { isBackAngle(flipAnim.value + peekAnim.value) }
+    }
+    val isEdgeVisible by remember(enableGyroTilt) {
+        derivedStateOf {
+            val raw = flipAnim.value + peekAnim.value
+            val gy = if (enableGyroTilt) gyroTilt.roll * 14f else 0f
+            abs(sin((raw + gy) * (PI / 180.0)).toFloat()) > 0.06f
+        }
+    }
+    // 翻转过程自带自然扫光与磨砂高光，配合陀螺仪/重力实时视差角驱动卡面高光与全息镭射反光；
+    // 通过函数提供器把动画/传感器状态读取延迟到 graphicsLayer 与 Draw 阶段，避免 120Hz 逐帧重组。
+    fun currentRawAngle(): Float = flipAnim.value + peekAnim.value
+    fun currentFlipGlint(): Float = sin(currentRawAngle() * (PI / 180.0)).toFloat()
+    fun currentLightX(): Float = ((if (enableGyroTilt) gyroTilt.roll else 0f) + currentFlipGlint() * 0.82f).coerceIn(-1.2f, 1.2f)
+    fun currentLightY(): Float = (if (enableGyroTilt) gyroTilt.pitch else 0f).coerceIn(-1f, 1f)
+    fun currentDynamicLightingActive(): Boolean = enableGyroTilt || abs(currentFlipGlint()) > 0.02f
+    fun currentTotalRotY(): Float = currentRawAngle() + if (enableGyroTilt) gyroTilt.roll * 14f else 0f
+    fun currentTotalRotX(): Float = if (enableGyroTilt) -gyroTilt.pitch * 11f else 0f
+    fun currentEdgeVisibility(): Float = abs(sin(currentTotalRotY() * (PI / 180.0)).toFloat()).coerceIn(0f, 1f)
+    fun currentFrostedIntensity(): Float = (0.35f + currentEdgeVisibility() * 0.65f).coerceIn(0f, 1f)
 
-    val totalRotY = rawAngle + gyroRotY
-    val totalRotX = gyroRotX
-    val rotYRad = totalRotY * (PI / 180.0)
-    val edgeSinY = sin(rotYRad).toFloat()
-    val edgeCosY = cos(rotYRad).toFloat()
-    val edgeVisibility = abs(edgeSinY).coerceIn(0f, 1f)
-    // 真实 3D 物理外法线推导：可见厚度边永远位于靠近镜头的那一侧（符号严格等于 -sign(sin θ · cos θ)）
-    val edgeDirection = if (edgeSinY * edgeCosY >= 0f) -1f else 1f
     // 根据卡面本身莫奈色板自动派生同色系深哑光/金属切边色，杜绝违和的刺眼纯白边条
     val edgePalette = remember(artBitmap, preset) {
         artBitmap?.let(::extractMonetBackPalette) ?: presetPalette(preset)
     }
-    // 翻转角度越大，硬件投影平滑衰减至 0，彻底消除旋转时背后露出的浅灰色矩形底框
-    val flipShadowScale = (1f - abs(flipGlint)).coerceIn(0f, 1f).let { it * it }
-    val effectiveElevation = elevation * flipShadowScale
 
     Box(
         modifier = modifier.then(gestureModifier)
     ) {
         // 真实 ISO ID-1 比例卡片物理厚度层（3.0dp，10 层亚像素连续切边；自动保持与卡面一致的明暗亮度，浅色卡绝不发黑）
-        if (edgeVisibility > 0.06f) {
+        if (isEdgeVisible) {
             val layerCount = 10
             val maxThicknessDp = 3.0.dp
-            val edgeAlpha = ((edgeVisibility - 0.06f) / 0.14f).coerceIn(0f, 1f)
-            val avgLuma = (
-                0.2126f * edgePalette.top.red + 0.7152f * edgePalette.top.green + 0.0722f * edgePalette.top.blue +
-                    0.2126f * edgePalette.bottom.red + 0.7152f * edgePalette.bottom.green + 0.0722f * edgePalette.bottom.blue
-                ) * 0.5f
-            val isLightCard = avgLuma > 0.45f
-
-            val edgeTopBase = if (isLightCard) {
-                Color(
-                    red = (edgePalette.top.red * 0.86f + 0.10f).coerceIn(0f, 1f),
-                    green = (edgePalette.top.green * 0.86f + 0.10f).coerceIn(0f, 1f),
-                    blue = (edgePalette.top.blue * 0.86f + 0.11f).coerceIn(0f, 1f),
+            val edgeColors = remember(edgePalette) {
+                val avgLuma = (
+                    0.2126f * edgePalette.top.red + 0.7152f * edgePalette.top.green + 0.0722f * edgePalette.top.blue +
+                        0.2126f * edgePalette.bottom.red + 0.7152f * edgePalette.bottom.green + 0.0722f * edgePalette.bottom.blue
+                    ) * 0.5f
+                val isLightCard = avgLuma > 0.45f
+                val edgeTopBase = if (isLightCard) {
+                    Color(
+                        red = (edgePalette.top.red * 0.86f + 0.10f).coerceIn(0f, 1f),
+                        green = (edgePalette.top.green * 0.86f + 0.10f).coerceIn(0f, 1f),
+                        blue = (edgePalette.top.blue * 0.86f + 0.11f).coerceIn(0f, 1f),
+                        alpha = 1f
+                    )
+                } else {
+                    Color(
+                        red = (edgePalette.top.red * 0.75f + 0.14f).coerceIn(0f, 1f),
+                        green = (edgePalette.top.green * 0.75f + 0.14f).coerceIn(0f, 1f),
+                        blue = (edgePalette.top.blue * 0.75f + 0.16f).coerceIn(0f, 1f),
+                        alpha = 1f
+                    )
+                }
+                val edgeBottomBase = if (isLightCard) {
+                    Color(
+                        red = (edgePalette.bottom.red * 0.82f + 0.10f).coerceIn(0f, 1f),
+                        green = (edgePalette.bottom.green * 0.82f + 0.10f).coerceIn(0f, 1f),
+                        blue = (edgePalette.bottom.blue * 0.82f + 0.11f).coerceIn(0f, 1f),
+                        alpha = 1f
+                    )
+                } else {
+                    Color(
+                        red = (edgePalette.bottom.red * 0.68f + 0.10f).coerceIn(0f, 1f),
+                        green = (edgePalette.bottom.green * 0.68f + 0.10f).coerceIn(0f, 1f),
+                        blue = (edgePalette.bottom.blue * 0.68f + 0.12f).coerceIn(0f, 1f),
+                        alpha = 1f
+                    )
+                }
+                val bevelHighlight = Color(
+                    red = (edgeTopBase.red * 0.55f + 0.42f).coerceIn(0f, 1f),
+                    green = (edgeTopBase.green * 0.55f + 0.42f).coerceIn(0f, 1f),
+                    blue = (edgeTopBase.blue * 0.55f + 0.44f).coerceIn(0f, 1f),
                     alpha = 1f
                 )
-            } else {
-                Color(
-                    red = (edgePalette.top.red * 0.75f + 0.14f).coerceIn(0f, 1f),
-                    green = (edgePalette.top.green * 0.75f + 0.14f).coerceIn(0f, 1f),
-                    blue = (edgePalette.top.blue * 0.75f + 0.16f).coerceIn(0f, 1f),
-                    alpha = 1f
-                )
+                Quad(isLightCard, edgeTopBase, edgeBottomBase, bevelHighlight)
             }
-            val edgeBottomBase = if (isLightCard) {
-                Color(
-                    red = (edgePalette.bottom.red * 0.82f + 0.10f).coerceIn(0f, 1f),
-                    green = (edgePalette.bottom.green * 0.82f + 0.10f).coerceIn(0f, 1f),
-                    blue = (edgePalette.bottom.blue * 0.82f + 0.11f).coerceIn(0f, 1f),
-                    alpha = 1f
-                )
-            } else {
-                Color(
-                    red = (edgePalette.bottom.red * 0.68f + 0.10f).coerceIn(0f, 1f),
-                    green = (edgePalette.bottom.green * 0.68f + 0.10f).coerceIn(0f, 1f),
-                    blue = (edgePalette.bottom.blue * 0.68f + 0.12f).coerceIn(0f, 1f),
-                    alpha = 1f
-                )
-            }
-            val bevelHighlight = Color(
-                red = (edgeTopBase.red * 0.55f + 0.42f).coerceIn(0f, 1f),
-                green = (edgeTopBase.green * 0.55f + 0.42f).coerceIn(0f, 1f),
-                blue = (edgeTopBase.blue * 0.55f + 0.44f).coerceIn(0f, 1f),
-                alpha = 1f
-            )
+            val isLightCard = edgeColors.first
+            val edgeTopBase = edgeColors.second
+            val edgeBottomBase = edgeColors.third
+            val bevelHighlight = edgeColors.fourth
 
             for (layer in layerCount downTo 1) {
                 val frac = layer.toFloat() / layerCount.toFloat()
                 val depthShade = if (isLightCard) 1f - frac * 0.12f else 1f - frac * 0.22f
-                val midSpecular = (1f - abs(frac - 0.35f) * 2.4f).coerceIn(0f, 1f) * 0.18f * edgeVisibility
-                fun shade(c: Color): Color = Color(
-                    red = (c.red * depthShade + bevelHighlight.red * midSpecular).coerceIn(0f, 1f),
-                    green = (c.green * depthShade + bevelHighlight.green * midSpecular).coerceIn(0f, 1f),
-                    blue = (c.blue * depthShade + bevelHighlight.blue * midSpecular).coerceIn(0f, 1f),
-                    alpha = edgeAlpha
-                )
                 val layerScale = 1f - frac * 0.002f
 
                 Box(
@@ -431,24 +435,43 @@ fun FlippableCardFace(
                         .fillMaxWidth()
                         .aspectRatio(STANDARD_CARD_ASPECT_RATIO)
                         .graphicsLayer {
+                            val totalRotY = currentTotalRotY()
+                            val rotYRad = totalRotY * (PI / 180.0)
+                            val edgeSinY = sin(rotYRad).toFloat()
+                            val edgeCosY = cos(rotYRad).toFloat()
+                            val edgeVis = abs(edgeSinY).coerceIn(0f, 1f)
+                            val edgeDir = if (edgeSinY * edgeCosY >= 0f) -1f else 1f
                             cameraDistance = 16f * density
                             rotationY = totalRotY
-                            rotationX = totalRotX
+                            rotationX = currentTotalRotX()
                             scaleX = layerScale
                             scaleY = layerScale
-                            translationX = edgeDirection * frac * maxThicknessDp.toPx() * edgeVisibility
+                            translationX = edgeDir * frac * maxThicknessDp.toPx() * edgeVis
+                            alpha = ((edgeVis - 0.06f) / 0.14f).coerceIn(0f, 1f)
+                            shape = StandardCardShape
+                            clip = true
                         }
-                        .clip(StandardCardShape)
-                        .background(
-                            Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.00f to shade(edgeTopBase),
-                                    0.42f to shade(bevelHighlight),
-                                    0.78f to shade(edgeBottomBase),
-                                    1.00f to shade(edgeBottomBase)
+                        .drawBehind {
+                            val edgeVis = currentEdgeVisibility()
+                            val midSpecular = (1f - abs(frac - 0.35f) * 2.4f).coerceIn(0f, 1f) * 0.18f * edgeVis
+                            fun shade(c: Color): Color = Color(
+                                red = (c.red * depthShade + bevelHighlight.red * midSpecular).coerceIn(0f, 1f),
+                                green = (c.green * depthShade + bevelHighlight.green * midSpecular).coerceIn(0f, 1f),
+                                blue = (c.blue * depthShade + bevelHighlight.blue * midSpecular).coerceIn(0f, 1f),
+                                alpha = 1f
+                            )
+                            val shadedBottom = shade(edgeBottomBase)
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.00f to shade(edgeTopBase),
+                                        0.42f to shade(bevelHighlight),
+                                        0.78f to shadedBottom,
+                                        1.00f to shadedBottom
+                                    )
                                 )
                             )
-                        )
+                        }
                 )
             }
         }
@@ -458,9 +481,14 @@ fun FlippableCardFace(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
+                    val totalRotY = currentTotalRotY()
+                    val flipShadowScale = (1f - abs(currentFlipGlint())).coerceIn(0f, 1f).let { it * it }
+                    val externalShadowScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
                     cameraDistance = 16f * density
                     rotationY = if (showingBack) totalRotY + 180f else totalRotY
-                    rotationX = totalRotX
+                    rotationX = currentTotalRotX()
+                    shadowElevation = (elevation * flipShadowScale * externalShadowScale).toPx()
+                    shape = StandardCardShape
                 }
         ) {
             if (!showingBack) {
@@ -474,11 +502,12 @@ fun FlippableCardFace(
                     network = network,
                     cardType = cardType,
                     dimAmount = dimAmount,
-                    elevation = effectiveElevation,
-                    tiltX = lightX,
-                    tiltY = lightY,
-                    enableDynamicLighting = dynamicLightingActive,
-                    frostedIntensity = (0.35f + edgeVisibility * 0.65f).coerceIn(0f, 1f)
+                    elevation = 0.dp,
+                    dimAmountProvider = dimAmountProvider,
+                    tiltXProvider = ::currentLightX,
+                    tiltYProvider = ::currentLightY,
+                    dynamicLightingProvider = ::currentDynamicLightingActive,
+                    frostedIntensityProvider = ::currentFrostedIntensity
                 )
             } else {
                 CardFaceBackSurface(
@@ -494,16 +523,19 @@ fun FlippableCardFace(
                     preset = preset,
                     artBitmap = artBitmap,
                     dimAmount = dimAmount,
-                    elevation = effectiveElevation,
-                    tiltX = -lightX,
-                    tiltY = lightY,
-                    enableDynamicLighting = dynamicLightingActive,
-                    frostedIntensity = (0.35f + edgeVisibility * 0.65f).coerceIn(0f, 1f)
+                    elevation = 0.dp,
+                    dimAmountProvider = dimAmountProvider,
+                    tiltXProvider = { -currentLightX() },
+                    tiltYProvider = ::currentLightY,
+                    dynamicLightingProvider = ::currentDynamicLightingActive,
+                    frostedIntensityProvider = ::currentFrostedIntensity
                 )
             }
         }
     }
 }
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 /**
  * 1.586:1 哑光极简实体卡面（正面）。
@@ -527,13 +559,27 @@ fun CardFaceSurface(
     tiltX: Float = 0f,
     tiltY: Float = 0f,
     enableDynamicLighting: Boolean = false,
-    frostedIntensity: Float = 0.28f
+    frostedIntensity: Float = 0.28f,
+    tiltXProvider: (() -> Float)? = null,
+    tiltYProvider: (() -> Float)? = null,
+    dynamicLightingProvider: (() -> Boolean)? = null,
+    frostedIntensityProvider: (() -> Float)? = null,
+    dimAmountProvider: (() -> Float)? = null
 ) {
-    val palette = presetPalette(preset)
-    val bankIconRes = resolveBankIconRes(issuer)
-    val networkIconRes = resolveCardNetworkRes(name = name, issuer = issuer, cardNumber = cardNumber, network = network)
-    val cardKindTag = resolveCardKindTag(name = name, cardNumber = cardNumber, cardType = cardType)
-    val tailDisplay = formatCardFrontTail(numberPreview)
+    val palette = remember(preset) { presetPalette(preset) }
+    val bankIconRes = remember(issuer) { resolveBankIconRes(issuer) }
+    val networkIconRes = remember(name, issuer, cardNumber, network) {
+        resolveCardNetworkRes(name = name, issuer = issuer, cardNumber = cardNumber, network = network)
+    }
+    val cardKindTag = remember(name, cardNumber, cardType) {
+        resolveCardKindTag(name = name, cardNumber = cardNumber, cardType = cardType)
+    }
+    val tailDisplay = remember(numberPreview) { formatCardFrontTail(numberPreview) }
+    val resolvedTiltX = tiltXProvider ?: { tiltX }
+    val resolvedTiltY = tiltYProvider ?: { tiltY }
+    val resolvedDynamicLighting = dynamicLightingProvider ?: { enableDynamicLighting }
+    val resolvedFrostedIntensity = frostedIntensityProvider ?: { frostedIntensity }
+    val resolvedDimAmount = dimAmountProvider ?: { dimAmount }
 
     Surface(
         shape = StandardCardShape,
@@ -555,22 +601,30 @@ fun CardFaceSurface(
                     filterQuality = FilterQuality.Medium,
                     modifier = Modifier.fillMaxSize()
                 )
-                if (frostedIntensity > 0.01f) {
+                if (frostedIntensityProvider != null || frostedIntensity > 0.01f) {
                     CardFilmGrainOverlay(
-                        alpha = (0.028f + frostedIntensity * 0.032f).coerceAtMost(0.065f),
+                        alphaProvider = {
+                            val f = resolvedFrostedIntensity()
+                            if (f > 0.01f) (0.028f + f * 0.032f).coerceAtMost(0.065f) else 0f
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                     CardFrostedSheenOverlay(
                         intensity = frostedIntensity,
                         tiltX = tiltX,
+                        intensityProvider = resolvedFrostedIntensity,
+                        tiltXProvider = resolvedTiltX,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-                if (dimAmount > 0f) {
+                if (dimAmountProvider != null || dimAmount > 0f) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = dimAmount.coerceIn(0f, 0.55f)))
+                            .drawBehind {
+                                val d = resolvedDimAmount().coerceIn(0f, 0.55f)
+                                if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
+                            }
                     )
                 }
             } else {
@@ -578,11 +632,14 @@ fun CardFaceSurface(
                 CardMatteBackground(palette = palette)
                 CardFilmGrainOverlay(alpha = 0.042f, modifier = Modifier.fillMaxSize())
 
-                if (dimAmount > 0f) {
+                if (dimAmountProvider != null || dimAmount > 0f) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = dimAmount.coerceIn(0f, 0.55f)))
+                            .drawBehind {
+                                val d = resolvedDimAmount().coerceIn(0f, 0.55f)
+                                if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
+                            }
                     )
                 }
 
@@ -695,14 +752,17 @@ fun CardFaceSurface(
                 }
             }
 
-            if (enableDynamicLighting || abs(tiltX) > 0.01f || abs(tiltY) > 0.01f) {
-                CardSpecularGlareOverlay(
-                    tiltX = tiltX,
-                    tiltY = tiltY,
-                    isCustomArt = artBitmap != null,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
+            CardSpecularGlareOverlay(
+                tiltX = tiltX,
+                tiltY = tiltY,
+                isCustomArt = artBitmap != null,
+                tiltXProvider = resolvedTiltX,
+                tiltYProvider = resolvedTiltY,
+                activeProvider = {
+                    resolvedDynamicLighting() || abs(resolvedTiltX()) > 0.01f || abs(resolvedTiltY()) > 0.01f
+                },
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }
@@ -741,21 +801,37 @@ fun CardFaceBackSurface(
     tiltY: Float = 0f,
     enableDynamicLighting: Boolean = false,
     frostedIntensity: Float = 0.45f,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    tiltXProvider: (() -> Float)? = null,
+    tiltYProvider: (() -> Float)? = null,
+    dynamicLightingProvider: (() -> Boolean)? = null,
+    frostedIntensityProvider: (() -> Float)? = null,
+    dimAmountProvider: (() -> Float)? = null
 ) {
     // 莫奈取色：若正面有自定义卡面图则自动提取莫奈同色系深哑光色板，否则与正面预设色完全同步
     val palette = remember(artBitmap, preset) {
         artBitmap?.let(::extractMonetBackPalette) ?: presetPalette(preset)
     }
     val fgColor = palette.onSurface
-    val bankIconRes = resolveBankIconRes(issuer)
-    val networkKind = resolveCardNetworkKind(name = name, issuer = issuer, cardNumber = cardNumber, network = network)
-    val cardKindTag = resolveCardKindTag(name = name, cardNumber = cardNumber, cardType = cardType)?.lowercase()
-    val backCardNumber = formatCardBackNumber(
-        cardNumber = cardNumber,
-        numberPreview = numberPreview,
-        revealed = isNumberRevealed
-    )
+    val bankIconRes = remember(issuer) { resolveBankIconRes(issuer) }
+    val networkKind = remember(name, issuer, cardNumber, network) {
+        resolveCardNetworkKind(name = name, issuer = issuer, cardNumber = cardNumber, network = network)
+    }
+    val cardKindTag = remember(name, cardNumber, cardType) {
+        resolveCardKindTag(name = name, cardNumber = cardNumber, cardType = cardType)?.lowercase()
+    }
+    val backCardNumber = remember(cardNumber, numberPreview, isNumberRevealed) {
+        formatCardBackNumber(
+            cardNumber = cardNumber,
+            numberPreview = numberPreview,
+            revealed = isNumberRevealed
+        )
+    }
+    val resolvedTiltX = tiltXProvider ?: { tiltX }
+    val resolvedTiltY = tiltYProvider ?: { tiltY }
+    val resolvedDynamicLighting = dynamicLightingProvider ?: { enableDynamicLighting }
+    val resolvedFrostedIntensity = frostedIntensityProvider ?: { frostedIntensity }
+    val resolvedDimAmount = dimAmountProvider ?: { dimAmount }
 
     Surface(
         shape = StandardCardShape,
@@ -769,20 +845,25 @@ fun CardFaceBackSurface(
         Box(modifier = Modifier.fillMaxSize()) {
             CardMatteBackground(palette = palette)
             CardFilmGrainOverlay(
-                alpha = (0.052f + frostedIntensity * 0.030f).coerceAtMost(0.085f),
+                alphaProvider = { (0.052f + resolvedFrostedIntensity() * 0.030f).coerceAtMost(0.085f) },
                 modifier = Modifier.fillMaxSize()
             )
             CardFrostedSheenOverlay(
                 intensity = frostedIntensity,
                 tiltX = tiltX,
+                intensityProvider = resolvedFrostedIntensity,
+                tiltXProvider = resolvedTiltX,
                 modifier = Modifier.fillMaxSize()
             )
 
-            if (dimAmount > 0f) {
+            if (dimAmountProvider != null || dimAmount > 0f) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = dimAmount.coerceIn(0f, 0.55f)))
+                        .drawBehind {
+                            val d = resolvedDimAmount().coerceIn(0f, 0.55f)
+                            if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
+                        }
                 )
             }
 
@@ -824,9 +905,9 @@ fun CardFaceBackSurface(
                 ) {
                     NetworkBackHologram(
                         network = networkKind,
-                        tiltX = tiltX,
-                        tiltY = tiltY,
-                        enableDynamicLighting = enableDynamicLighting,
+                        tiltXProvider = resolvedTiltX,
+                        tiltYProvider = resolvedTiltY,
+                        dynamicLightingProvider = resolvedDynamicLighting,
                         modifier = Modifier.size(width = 50.dp, height = 32.dp)
                     )
 
@@ -1004,14 +1085,17 @@ fun CardFaceBackSurface(
                 }
             }
 
-            if (enableDynamicLighting || abs(tiltX) > 0.01f || abs(tiltY) > 0.01f) {
-                CardSpecularGlareOverlay(
-                    tiltX = tiltX,
-                    tiltY = tiltY,
-                    isCustomArt = false,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
+            CardSpecularGlareOverlay(
+                tiltX = tiltX,
+                tiltY = tiltY,
+                isCustomArt = false,
+                tiltXProvider = resolvedTiltX,
+                tiltYProvider = resolvedTiltY,
+                activeProvider = {
+                    resolvedDynamicLighting() || abs(resolvedTiltX()) > 0.01f || abs(resolvedTiltY()) > 0.01f
+                },
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }
@@ -1024,13 +1108,17 @@ fun CardFaceBackSurface(
 private fun CardFrostedSheenOverlay(
     intensity: Float,
     tiltX: Float,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    intensityProvider: (() -> Float)? = null,
+    tiltXProvider: (() -> Float)? = null
 ) {
-    val alpha = intensity.coerceIn(0f, 1f)
     Canvas(modifier = modifier) {
+        val alpha = (intensityProvider?.invoke() ?: intensity).coerceIn(0f, 1f)
+        if (alpha <= 0.01f) return@Canvas
+        val curTiltX = tiltXProvider?.invoke() ?: tiltX
         val w = size.width
         val h = size.height
-        val shift = tiltX * w * 0.42f
+        val shift = curTiltX * w * 0.42f
         // 宽幅柔和磨砂漫反射带
         drawRect(
             brush = Brush.linearGradient(
@@ -1069,79 +1157,92 @@ private fun CardSpecularGlareOverlay(
     tiltX: Float,
     tiltY: Float,
     isCustomArt: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    tiltXProvider: (() -> Float)? = null,
+    tiltYProvider: (() -> Float)? = null,
+    activeProvider: (() -> Boolean)? = null
 ) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
+    androidx.compose.foundation.layout.Box(
+        modifier = modifier.drawWithCache {
+            val cornerPx = 16.dp.toPx()
+            val cornerRadius = CornerRadius(cornerPx, cornerPx)
+            val rimStroke = Stroke(width = 1.1.dp.toPx())
+            val chromaStroke = Stroke(width = 1.6.dp.toPx())
+            onDrawBehind {
+                if (activeProvider != null && !activeProvider()) return@onDrawBehind
+                val curTiltX = tiltXProvider?.invoke() ?: tiltX
+                val curTiltY = tiltYProvider?.invoke() ?: tiltY
+                val w = size.width
+                val h = size.height
+                val tiltMag = hypot(curTiltX, curTiltY).coerceIn(0f, 1.2f)
 
-        // 1. 主斜向漫反射扫光带：随 tiltX / tiltY 平移并轻微旋偏
-        val cx = w * (0.5f + tiltX * 0.62f)
-        val cy = h * (0.5f + tiltY * 0.48f)
-        val angleRad = (0.58 + tiltX * 0.28).toFloat() // 约 33° ± 16°
-        val halfSpan = maxOf(w, h) * 0.56f
-        val dx = cos(angleRad) * halfSpan
-        val dy = sin(angleRad) * halfSpan
+                // 1. 主斜向漫反射扫光带：随 tiltX / tiltY 平移并轻微旋偏
+                val cx = w * (0.5f + curTiltX * 0.62f)
+                val cy = h * (0.5f + curTiltY * 0.48f)
+                val angleRad = (0.58 + curTiltX * 0.28).toFloat() // 约 33° ± 16°
+                val halfSpan = maxOf(w, h) * 0.56f
+                val dx = cos(angleRad) * halfSpan
+                val dy = sin(angleRad) * halfSpan
 
-        val peakAlpha = if (isCustomArt) {
-            (0.09f + 0.13f * tiltMag).coerceAtMost(0.22f)
-        } else {
-            (0.10f + 0.15f * tiltMag).coerceAtMost(0.25f)
-        }
-        val midAlpha = peakAlpha * 0.35f
+                val peakAlpha = if (isCustomArt) {
+                    (0.09f + 0.13f * tiltMag).coerceAtMost(0.22f)
+                } else {
+                    (0.10f + 0.15f * tiltMag).coerceAtMost(0.25f)
+                }
+                val midAlpha = peakAlpha * 0.35f
 
-        drawRect(
-            brush = Brush.linearGradient(
-                colorStops = arrayOf(
-                    0.00f to Color.Transparent,
-                    0.34f to Color.White.copy(alpha = midAlpha),
-                    0.50f to Color.White.copy(alpha = peakAlpha),
-                    0.66f to Color.White.copy(alpha = midAlpha),
-                    1.00f to Color.Transparent
-                ),
-                start = Offset(cx - dx, cy - dy),
-                end = Offset(cx + dx, cy + dy)
-            )
-        )
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colorStops = arrayOf(
+                            0.00f to Color.Transparent,
+                            0.34f to Color.White.copy(alpha = midAlpha),
+                            0.50f to Color.White.copy(alpha = peakAlpha),
+                            0.66f to Color.White.copy(alpha = midAlpha),
+                            1.00f to Color.Transparent
+                        ),
+                        start = Offset(cx - dx, cy - dy),
+                        end = Offset(cx + dx, cy + dy)
+                    )
+                )
 
-        // 2. 卡片边缘金属/哑光切角追光（高光点随入射角沿边框滑动）
-        val rimStart = Offset(w * (0.5f - tiltX * 0.55f), h * (0.5f - tiltY * 0.55f))
-        val rimEnd = Offset(w * (0.5f + tiltX * 0.55f), h * (0.5f + tiltY * 0.55f))
-        val rimAlpha = (0.14f + 0.22f * tiltMag).coerceAtMost(0.36f)
-        val cornerPx = 16.dp.toPx()
-        drawRoundRect(
-            brush = Brush.linearGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = rimAlpha),
-                    Color.White.copy(alpha = 0.04f),
-                    Color.White.copy(alpha = rimAlpha * 0.55f)
-                ),
-                start = rimStart,
-                end = rimEnd
-            ),
-            cornerRadius = CornerRadius(cornerPx, cornerPx),
-            style = Stroke(width = 1.1.dp.toPx())
-        )
-
-        // 3. 借鉴 shader.se 光学镜头的极轻微边缘色散（仅在大倾角晃动时浮现，克制不花哨）
-        if (tiltMag > 0.16f) {
-            val chromaAlpha = ((tiltMag - 0.16f) * 0.26f).coerceAtMost(0.22f)
-            drawRoundRect(
-                brush = Brush.linearGradient(
-                    colors = listOf(
-                        Color(0xFF38BDF8).copy(alpha = chromaAlpha),
-                        Color.Transparent,
-                        Color(0xFFF472B6).copy(alpha = chromaAlpha)
+                // 2. 卡片边缘金属/哑光切角追光（高光点随入射角沿边框滑动）
+                val rimStart = Offset(w * (0.5f - curTiltX * 0.55f), h * (0.5f - curTiltY * 0.55f))
+                val rimEnd = Offset(w * (0.5f + curTiltX * 0.55f), h * (0.5f + curTiltY * 0.55f))
+                val rimAlpha = (0.14f + 0.22f * tiltMag).coerceAtMost(0.36f)
+                drawRoundRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = rimAlpha),
+                            Color.White.copy(alpha = 0.04f),
+                            Color.White.copy(alpha = rimAlpha * 0.55f)
+                        ),
+                        start = rimStart,
+                        end = rimEnd
                     ),
-                    start = rimStart,
-                    end = rimEnd
-                ),
-                cornerRadius = CornerRadius(cornerPx, cornerPx),
-                style = Stroke(width = 1.6.dp.toPx())
-            )
+                    cornerRadius = cornerRadius,
+                    style = rimStroke
+                )
+
+                // 3. 借鉴 shader.se 光学镜头的极轻微边缘色散（仅在大倾角晃动时浮现，克制不花哨）
+                if (tiltMag > 0.16f) {
+                    val chromaAlpha = ((tiltMag - 0.16f) * 0.26f).coerceAtMost(0.22f)
+                    drawRoundRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color(0xFF38BDF8).copy(alpha = chromaAlpha),
+                                Color.Transparent,
+                                Color(0xFFF472B6).copy(alpha = chromaAlpha)
+                            ),
+                            start = rimStart,
+                            end = rimEnd
+                        ),
+                        cornerRadius = cornerRadius,
+                        style = chromaStroke
+                    )
+                }
+            }
         }
-    }
+    )
 }
 
 /**
@@ -1153,435 +1254,410 @@ private fun CardSpecularGlareOverlay(
 @Composable
 private fun NetworkBackHologram(
     network: CardNetworkKind,
-    tiltX: Float = 0f,
-    tiltY: Float = 0f,
-    enableDynamicLighting: Boolean = false,
+    tiltXProvider: () -> Float = { 0f },
+    tiltYProvider: () -> Float = { 0f },
+    dynamicLightingProvider: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     when (network) {
-        CardNetworkKind.UNIONPAY -> UnionPayPearlHologram(tiltX, tiltY, enableDynamicLighting, modifier)
-        CardNetworkKind.MASTERCARD -> MasterCardPearlHologram(tiltX, tiltY, enableDynamicLighting, modifier)
-        CardNetworkKind.VISA -> VisaPearlHologram(tiltX, tiltY, enableDynamicLighting, modifier)
-        else -> MasterCardPearlHologram(tiltX, tiltY, enableDynamicLighting, modifier)
+        CardNetworkKind.UNIONPAY -> UnionPayPearlHologram(tiltXProvider, tiltYProvider, dynamicLightingProvider, modifier)
+        CardNetworkKind.MASTERCARD -> MasterCardPearlHologram(tiltXProvider, tiltYProvider, dynamicLightingProvider, modifier)
+        CardNetworkKind.VISA -> VisaPearlHologram(tiltXProvider, tiltYProvider, dynamicLightingProvider, modifier)
+        else -> MasterCardPearlHologram(tiltXProvider, tiltYProvider, dynamicLightingProvider, modifier)
     }
 }
 
 /** MasterCard 真实背面同款：银铬金属交叠双地球全息防伪标（完整经纬网球面、大陆浮雕与实时虹彩衍射）。 */
 @Composable
 private fun MasterCardPearlHologram(
-    tiltX: Float = 0f,
-    tiltY: Float = 0f,
-    enableDynamicLighting: Boolean = false,
+    tiltXProvider: () -> Float = { 0f },
+    tiltYProvider: () -> Float = { 0f },
+    dynamicLightingProvider: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
-    Canvas(modifier = modifier) {
-        val h = size.height
-        val w = size.width
-        val radius = h * 0.46f
-        val leftCenter = Offset(w * 0.36f, h * 0.5f)
-        val rightCenter = Offset(w * 0.64f, h * 0.5f)
-        val shiftX = tiltX * w * 0.48f
-        val shiftY = tiltY * h * 0.40f
-        val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
+    Box(
+        modifier = modifier.drawWithCache {
+            val h = size.height
+            val w = size.width
+            val radius = h * 0.46f
+            val leftCenter = Offset(w * 0.36f, h * 0.5f)
+            val rightCenter = Offset(w * 0.64f, h * 0.5f)
 
-        val leftPath = Path().apply {
-            addOval(Rect(leftCenter.x - radius, leftCenter.y - radius, leftCenter.x + radius, leftCenter.y + radius))
-        }
-        val rightPath = Path().apply {
-            addOval(Rect(rightCenter.x - radius, rightCenter.y - radius, rightCenter.x + radius, rightCenter.y + radius))
-        }
-        val unionPath = Path.combine(PathOperation.Union, leftPath, rightPath)
+            val leftPath = Path().apply {
+                addOval(Rect(leftCenter.x - radius, leftCenter.y - radius, leftCenter.x + radius, leftCenter.y + radius))
+            }
+            val rightPath = Path().apply {
+                addOval(Rect(rightCenter.x - radius, rightCenter.y - radius, rightCenter.x + radius, rightCenter.y + radius))
+            }
+            val unionPath = Path.combine(PathOperation.Union, leftPath, rightPath)
+            val sw = 0.55.dp.toPx()
+            val gridStroke = Stroke(width = sw)
+            val rimStroke = Stroke(width = 0.7.dp.toPx())
+            val innerRimStroke = Stroke(width = 0.45.dp.toPx())
+            val gridDark = Color(0xFF334155).copy(alpha = 0.42f)
+            val gridLight = Color.White.copy(alpha = 0.55f).copy(alpha = 0.28f)
+            val yFracs = floatArrayOf(-0.62f, -0.32f, 0f, 0.32f, 0.62f)
+            val xScales = floatArrayOf(0.38f, 0.72f)
 
-        // 1. 金属拉丝银铬基底（裁剪在交叠双圆内）
-        clipPath(unionPath) {
-            drawRect(
-                brush = Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0.00f to Color(0xFFD8DEE8),
-                        0.28f to Color(0xFFF8FAFC),
-                        0.52f to Color(0xFFA8B3C2),
-                        0.78f to Color(0xFFE9EEF5),
-                        1.00f to Color(0xFFBAC5D4)
-                    ),
-                    start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
-                    end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
-                )
+            fun buildLandPath(center: Offset): Path = Path().apply {
+                moveTo(center.x - radius * 0.45f, center.y - radius * 0.25f)
+                quadraticTo(center.x - radius * 0.10f, center.y - radius * 0.48f, center.x + radius * 0.28f, center.y - radius * 0.18f)
+                quadraticTo(center.x + radius * 0.12f, center.y + radius * 0.16f, center.x - radius * 0.22f, center.y + radius * 0.36f)
+                quadraticTo(center.x - radius * 0.48f, center.y + radius * 0.08f, center.x - radius * 0.45f, center.y - radius * 0.25f)
+                close()
+            }
+            val leftLand = buildLandPath(leftCenter)
+            val rightLand = buildLandPath(rightCenter)
+            val leftGlobeBrush = Brush.radialGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.32f),
+                    Color.Transparent,
+                    Color(0xFF1E293B).copy(alpha = 0.24f)
+                ),
+                center = Offset(leftCenter.x - radius * 0.28f, leftCenter.y - radius * 0.28f),
+                radius = radius * 1.15f
+            )
+            val rightGlobeBrush = Brush.radialGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.32f),
+                    Color.Transparent,
+                    Color(0xFF1E293B).copy(alpha = 0.24f)
+                ),
+                center = Offset(rightCenter.x - radius * 0.28f, rightCenter.y - radius * 0.28f),
+                radius = radius * 1.15f
             )
 
-            // 2. 激光微雕双地球经纬网格（左右半球分别绘制经线椭圆与纬线弧）
-            fun drawGlobeGraticule(center: Offset, clipGlobe: Path) {
-                val gridDark = Color(0xFF334155).copy(alpha = 0.42f)
-                val gridLight = Color.White.copy(alpha = 0.55f)
-                val sw = 0.55.dp.toPx()
+            onDrawBehind {
+                val tiltX = tiltXProvider()
+                val tiltY = tiltYProvider()
+                val enableDynamicLighting = dynamicLightingProvider()
+                val shiftX = tiltX * w * 0.48f
+                val shiftY = tiltY * h * 0.40f
+                val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
 
-                clipPath(clipGlobe) {
-                    // 球面立体微阴影（模拟 3D 凸起球体）
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.32f),
-                                Color.Transparent,
-                                Color(0xFF1E293B).copy(alpha = 0.24f)
+                clipPath(unionPath) {
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFFD8DEE8),
+                                0.28f to Color(0xFFF8FAFC),
+                                0.52f to Color(0xFFA8B3C2),
+                                0.78f to Color(0xFFE9EEF5),
+                                1.00f to Color(0xFFBAC5D4)
                             ),
-                            center = Offset(center.x - radius * 0.28f, center.y - radius * 0.28f),
-                            radius = radius * 1.15f
-                        ),
-                        radius = radius,
-                        center = center
+                            start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
+                            end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
+                        )
                     )
 
-                    // 纬线（赤道 + 上下 ±32° / ±62°）
-                    listOf(-0.62f, -0.32f, 0f, 0.32f, 0.62f).forEach { yFrac ->
-                        val y = center.y + radius * yFrac
-                        drawLine(
-                            color = gridDark,
-                            start = Offset(center.x - radius, y),
-                            end = Offset(center.x + radius, y),
-                            strokeWidth = sw
-                        )
+                    fun drawGlobeGraticule(center: Offset, clipGlobe: Path, globeBrush: Brush, land: Path) {
+                        clipPath(clipGlobe) {
+                            drawCircle(brush = globeBrush, radius = radius, center = center)
+                            for (yFrac in yFracs) {
+                                val y = center.y + radius * yFrac
+                                drawLine(gridDark, Offset(center.x - radius, y), Offset(center.x + radius, y), strokeWidth = sw)
+                            }
+                            drawLine(gridDark, Offset(center.x, center.y - radius), Offset(center.x, center.y + radius), strokeWidth = sw)
+                            for (xScale in xScales) {
+                                val rx = radius * xScale
+                                drawOval(
+                                    color = gridDark,
+                                    topLeft = Offset(center.x - rx, center.y - radius),
+                                    size = Size(rx * 2f, radius * 2f),
+                                    style = gridStroke
+                                )
+                            }
+                            drawPath(land, color = gridLight)
+                        }
                     }
 
-                    // 经线（中央子午线 + 两组椭圆弧）
-                    drawLine(
-                        color = gridDark,
-                        start = Offset(center.x, center.y - radius),
-                        end = Offset(center.x, center.y + radius),
-                        strokeWidth = sw
+                    drawGlobeGraticule(leftCenter, leftPath, leftGlobeBrush, leftLand)
+                    drawGlobeGraticule(rightCenter, rightPath, rightGlobeBrush, rightLand)
+
+                    val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
+                        (0.28f + 0.38f * tiltMag).coerceAtMost(0.68f)
+                    } else {
+                        0.22f
+                    }
+                    val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
+                    val angle = (0.55 + tiltX * 0.45).toFloat()
+                    val span = w * 0.88f
+                    val dx = cos(angle) * span
+                    val dy = sin(angle) * span
+
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color.Transparent,
+                                0.18f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.85f),
+                                0.34f to Color(0xFFA78BFA).copy(alpha = holoAlpha * 0.88f),
+                                0.48f to Color(0xFFF472B6).copy(alpha = holoAlpha * 0.82f),
+                                0.58f to Color.White.copy(alpha = (holoAlpha * 1.18f).coerceAtMost(0.88f)),
+                                0.72f to Color(0xFFFDE047).copy(alpha = holoAlpha * 0.80f),
+                                0.86f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.76f),
+                                1.00f to Color.Transparent
+                            ),
+                            start = Offset(bandCenter.x - dx, bandCenter.y - dy),
+                            end = Offset(bandCenter.x + dx, bandCenter.y + dy)
+                        )
                     )
-                    listOf(0.38f, 0.72f).forEach { xScale ->
-                        val rx = radius * xScale
-                        drawOval(
-                            color = gridDark,
-                            topLeft = Offset(center.x - rx, center.y - radius),
-                            size = Size(rx * 2f, radius * 2f),
-                            style = Stroke(width = sw)
-                        )
-                    }
-
-                    // 极简激光浮雕大陆轮廓剪影
-                    val land = Path().apply {
-                        moveTo(center.x - radius * 0.45f, center.y - radius * 0.25f)
-                        quadraticTo(center.x - radius * 0.10f, center.y - radius * 0.48f, center.x + radius * 0.28f, center.y - radius * 0.18f)
-                        quadraticTo(center.x + radius * 0.12f, center.y + radius * 0.16f, center.x - radius * 0.22f, center.y + radius * 0.36f)
-                        quadraticTo(center.x - radius * 0.48f, center.y + radius * 0.08f, center.x - radius * 0.45f, center.y - radius * 0.25f)
-                        close()
-                    }
-                    drawPath(land, color = gridLight.copy(alpha = 0.28f))
                 }
+
+                drawPath(unionPath, color = Color.White.copy(alpha = 0.65f), style = rimStroke)
+                drawCircle(color = Color(0xFF475569).copy(alpha = 0.25f), radius = radius, center = leftCenter, style = innerRimStroke)
+                drawCircle(color = Color(0xFF475569).copy(alpha = 0.25f), radius = radius, center = rightCenter, style = innerRimStroke)
             }
-
-            drawGlobeGraticule(leftCenter, leftPath)
-            drawGlobeGraticule(rightCenter, rightPath)
-
-            // 3. 实时激光全息虹彩衍射扫光带
-            val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
-                (0.28f + 0.38f * tiltMag).coerceAtMost(0.68f)
-            } else {
-                0.22f
-            }
-            val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
-            val angle = (0.55 + tiltX * 0.45).toFloat()
-            val span = w * 0.88f
-            val dx = cos(angle) * span
-            val dy = sin(angle) * span
-
-            drawRect(
-                brush = Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0.00f to Color.Transparent,
-                        0.18f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.85f),
-                        0.34f to Color(0xFFA78BFA).copy(alpha = holoAlpha * 0.88f),
-                        0.48f to Color(0xFFF472B6).copy(alpha = holoAlpha * 0.82f),
-                        0.58f to Color.White.copy(alpha = (holoAlpha * 1.18f).coerceAtMost(0.88f)),
-                        0.72f to Color(0xFFFDE047).copy(alpha = holoAlpha * 0.80f),
-                        0.86f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.76f),
-                        1.00f to Color.Transparent
-                    ),
-                    start = Offset(bandCenter.x - dx, bandCenter.y - dy),
-                    end = Offset(bandCenter.x + dx, bandCenter.y + dy)
-                )
-            )
         }
-
-        // 4. 双圆精细金属外轮廓刻线
-        val rimStroke = Stroke(width = 0.7.dp.toPx())
-        drawPath(unionPath, color = Color.White.copy(alpha = 0.65f), style = rimStroke)
-        drawCircle(color = Color(0xFF475569).copy(alpha = 0.25f), radius = radius, center = leftCenter, style = Stroke(width = 0.45.dp.toPx()))
-        drawCircle(color = Color(0xFF475569).copy(alpha = 0.25f), radius = radius, center = rightCenter, style = Stroke(width = 0.45.dp.toPx()))
-    }
+    )
 }
 
 /** 银联真实背面同款：银金全息防伪箔片 + 激光微雕「天坛祈年殿」三重攒尖翘角檐与汉白玉基座。 */
 @Composable
 private fun UnionPayPearlHologram(
-    tiltX: Float = 0f,
-    tiltY: Float = 0f,
-    enableDynamicLighting: Boolean = false,
+    tiltXProvider: () -> Float = { 0f },
+    tiltYProvider: () -> Float = { 0f },
+    dynamicLightingProvider: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val corner = CornerRadius(h * 0.16f, h * 0.16f)
-        val foilPath = Path().apply {
-            addRoundRect(RoundRect(0f, 0f, w, h, corner, corner, corner, corner))
-        }
-        val shiftX = tiltX * w * 0.48f
-        val shiftY = tiltY * h * 0.40f
-        val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
-
-        clipPath(foilPath) {
-            // 1. 银联经典香槟银金拉丝全息箔片底
-            drawRect(
-                brush = Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0.00f to Color(0xFFE7D7A8),
-                        0.26f to Color(0xFFFBF3D5),
-                        0.50f to Color(0xFFCBB274),
-                        0.76f to Color(0xFFF3E6BC),
-                        1.00f to Color(0xFFBFA25E)
-                    ),
-                    start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
-                    end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
-                )
-            )
-
-            // 2. 背景微雕防伪放射纹与细密水平纹
+    Box(
+        modifier = modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
             val cx = w * 0.5f
-            val microLineColor = Color(0xFF6B4C12).copy(alpha = 0.11f)
-            val microStroke = 0.4.dp.toPx()
-            for (i in 1..6) {
-                val y = h * (i / 7f)
-                drawLine(microLineColor, Offset(0f, y), Offset(w, y), strokeWidth = microStroke)
+            val corner = CornerRadius(h * 0.16f, h * 0.16f)
+            val foilPath = Path().apply {
+                addRoundRect(RoundRect(0f, 0f, w, h, corner, corner, corner, corner))
             }
-            drawCircle(
-                color = Color(0xFF6B4C12).copy(alpha = 0.14f),
-                radius = h * 0.42f,
-                center = Offset(cx, h * 0.50f),
-                style = Stroke(width = 0.55.dp.toPx())
-            )
+            val microStroke = 0.4.dp.toPx()
+            val circleStroke = Stroke(width = 0.55.dp.toPx())
+            val finialStroke = 1.1.dp.toPx()
+            val finialRadius = 1.3.dp.toPx()
+            val colStroke = 0.85.dp.toPx()
+            val roofHighlightStroke = 0.55.dp.toPx()
+            val baseCorner = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+            val rimStroke = Stroke(width = 0.65.dp.toPx())
 
-            // 3. 真实「天坛祈年殿」建筑激光浮雕剪影（宝顶 + 三重翘角攒尖顶 + 柱廊 + 三层祈谷坛）
+            fun buildRoof(topY: Float, botY: Float, topHalfW: Float, botHalfW: Float): Path = Path().apply {
+                moveTo(cx - topHalfW, topY)
+                lineTo(cx + topHalfW, topY)
+                quadraticTo(cx + botHalfW * 0.72f, botY - h * 0.01f, cx + botHalfW, botY - h * 0.025f)
+                lineTo(cx + botHalfW * 0.90f, botY + h * 0.015f)
+                lineTo(cx - botHalfW * 0.90f, botY + h * 0.015f)
+                lineTo(cx - botHalfW, botY - h * 0.025f)
+                quadraticTo(cx - botHalfW * 0.72f, botY - h * 0.01f, cx - topHalfW, topY)
+                close()
+            }
+            val roof1 = buildRoof(h * 0.19f, h * 0.33f, w * 0.025f, w * 0.17f)
+            val roof2 = buildRoof(h * 0.36f, h * 0.48f, w * 0.11f, w * 0.24f)
+            val roof3 = buildRoof(h * 0.51f, h * 0.62f, w * 0.16f, w * 0.30f)
+            val lowerPillars = floatArrayOf(-0.12f, -0.04f, 0.04f, 0.12f)
+            val midPillars = floatArrayOf(-0.08f, 0f, 0.08f)
+
+            val microLineColor = Color(0xFF6B4C12).copy(alpha = 0.11f)
             val roofFill = Color(0xFF5C4212).copy(alpha = 0.54f)
             val roofHighlight = Color(0xFFFFFBEB).copy(alpha = 0.58f)
             val pillarColor = Color(0xFF5C4212).copy(alpha = 0.46f)
 
-            // 顶部鎏金宝顶
-            drawLine(
-                color = roofFill,
-                start = Offset(cx, h * 0.10f),
-                end = Offset(cx, h * 0.21f),
-                strokeWidth = 1.1.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            drawCircle(color = roofHighlight, radius = 1.3.dp.toPx(), center = Offset(cx, h * 0.13f))
+            onDrawBehind {
+                val tiltX = tiltXProvider()
+                val tiltY = tiltYProvider()
+                val enableDynamicLighting = dynamicLightingProvider()
+                val shiftX = tiltX * w * 0.48f
+                val shiftY = tiltY * h * 0.40f
+                val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
 
-            // 辅助函数：绘制带翘角弧度的攒尖屋檐
-            fun drawPagodaRoof(topY: Float, botY: Float, topHalfW: Float, botHalfW: Float) {
-                val roof = Path().apply {
-                    moveTo(cx - topHalfW, topY)
-                    lineTo(cx + topHalfW, topY)
-                    // 右侧翘角弧线
-                    quadraticTo(cx + botHalfW * 0.72f, botY - h * 0.01f, cx + botHalfW, botY - h * 0.025f)
-                    lineTo(cx + botHalfW * 0.90f, botY + h * 0.015f)
-                    lineTo(cx - botHalfW * 0.90f, botY + h * 0.015f)
-                    lineTo(cx - botHalfW, botY - h * 0.025f)
-                    // 左侧翘角弧线
-                    quadraticTo(cx - botHalfW * 0.72f, botY - h * 0.01f, cx - topHalfW, topY)
-                    close()
+                clipPath(foilPath) {
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFFE7D7A8),
+                                0.26f to Color(0xFFFBF3D5),
+                                0.50f to Color(0xFFCBB274),
+                                0.76f to Color(0xFFF3E6BC),
+                                1.00f to Color(0xFFBFA25E)
+                            ),
+                            start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
+                            end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
+                        )
+                    )
+
+                    for (i in 1..6) {
+                        val y = h * (i / 7f)
+                        drawLine(microLineColor, Offset(0f, y), Offset(w, y), strokeWidth = microStroke)
+                    }
+                    drawCircle(
+                        color = Color(0xFF6B4C12).copy(alpha = 0.14f),
+                        radius = h * 0.42f,
+                        center = Offset(cx, h * 0.50f),
+                        style = circleStroke
+                    )
+
+                    drawLine(roofFill, Offset(cx, h * 0.10f), Offset(cx, h * 0.21f), strokeWidth = finialStroke, cap = StrokeCap.Round)
+                    drawCircle(color = roofHighlight, radius = finialRadius, center = Offset(cx, h * 0.13f))
+
+                    drawPath(roof1, color = roofFill)
+                    drawLine(roofHighlight, Offset(cx - w * 0.17f * 0.82f, h * 0.33f + h * 0.008f), Offset(cx + w * 0.17f * 0.82f, h * 0.33f + h * 0.008f), strokeWidth = roofHighlightStroke)
+                    drawPath(roof2, color = roofFill)
+                    drawLine(roofHighlight, Offset(cx - w * 0.24f * 0.82f, h * 0.48f + h * 0.008f), Offset(cx + w * 0.24f * 0.82f, h * 0.48f + h * 0.008f), strokeWidth = roofHighlightStroke)
+                    drawPath(roof3, color = roofFill)
+                    drawLine(roofHighlight, Offset(cx - w * 0.30f * 0.82f, h * 0.62f + h * 0.008f), Offset(cx + w * 0.30f * 0.82f, h * 0.62f + h * 0.008f), strokeWidth = roofHighlightStroke)
+
+                    for (dxFrac in lowerPillars) {
+                        drawLine(pillarColor, Offset(cx + w * dxFrac, h * 0.62f), Offset(cx + w * dxFrac, h * 0.72f), strokeWidth = colStroke)
+                    }
+                    for (dxFrac in midPillars) {
+                        drawLine(pillarColor, Offset(cx + w * dxFrac, h * 0.48f), Offset(cx + w * dxFrac, h * 0.52f), strokeWidth = colStroke * 0.85f)
+                    }
+
+                    drawRoundRect(roofFill.copy(alpha = 0.42f), Offset(cx - w * 0.26f, h * 0.72f), Size(w * 0.52f, h * 0.055f), baseCorner)
+                    drawRoundRect(roofFill.copy(alpha = 0.48f), Offset(cx - w * 0.32f, h * 0.785f), Size(w * 0.64f, h * 0.055f), baseCorner)
+                    drawRoundRect(roofFill.copy(alpha = 0.54f), Offset(cx - w * 0.38f, h * 0.85f), Size(w * 0.76f, h * 0.055f), baseCorner)
+
+                    val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
+                        (0.26f + 0.38f * tiltMag).coerceAtMost(0.66f)
+                    } else {
+                        0.20f
+                    }
+                    val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
+                    val angle = (0.52 + tiltX * 0.42).toFloat()
+                    val span = w * 0.86f
+                    val dx = cos(angle) * span
+                    val dy = sin(angle) * span
+
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color.Transparent,
+                                0.20f to Color(0xFFF59E0B).copy(alpha = holoAlpha * 0.72f),
+                                0.36f to Color(0xFFFB7185).copy(alpha = holoAlpha * 0.68f),
+                                0.50f to Color(0xFFFFFBEB).copy(alpha = (holoAlpha * 1.22f).coerceAtMost(0.88f)),
+                                0.66f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.74f),
+                                0.82f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.68f),
+                                1.00f to Color.Transparent
+                            ),
+                            start = Offset(bandCenter.x - dx, bandCenter.y - dy),
+                            end = Offset(bandCenter.x + dx, bandCenter.y + dy)
+                        )
+                    )
                 }
-                drawPath(roof, color = roofFill)
-                drawLine(
-                    color = roofHighlight,
-                    start = Offset(cx - botHalfW * 0.82f, botY + h * 0.008f),
-                    end = Offset(cx + botHalfW * 0.82f, botY + h * 0.008f),
-                    strokeWidth = 0.55.dp.toPx()
+
+                drawRoundRect(
+                    color = Color(0xFFFFFBEB).copy(alpha = 0.58f),
+                    cornerRadius = corner,
+                    style = rimStroke
                 )
             }
-
-            // 第一重檐（顶层尖顶）
-            drawPagodaRoof(topY = h * 0.19f, botY = h * 0.33f, topHalfW = w * 0.025f, botHalfW = w * 0.17f)
-            // 第二重檐（中层）
-            drawPagodaRoof(topY = h * 0.36f, botY = h * 0.48f, topHalfW = w * 0.11f, botHalfW = w * 0.24f)
-            // 第三重檐（底层宽檐）
-            drawPagodaRoof(topY = h * 0.51f, botY = h * 0.62f, topHalfW = w * 0.16f, botHalfW = w * 0.30f)
-
-            // 殿身柱廊（每层之间微柱）
-            val colStroke = 0.85.dp.toPx()
-            listOf(-0.12f, -0.04f, 0.04f, 0.12f).forEach { dxFrac ->
-                drawLine(pillarColor, Offset(cx + w * dxFrac, h * 0.62f), Offset(cx + w * dxFrac, h * 0.72f), strokeWidth = colStroke)
-            }
-            listOf(-0.08f, 0f, 0.08f).forEach { dxFrac ->
-                drawLine(pillarColor, Offset(cx + w * dxFrac, h * 0.48f), Offset(cx + w * dxFrac, h * 0.52f), strokeWidth = colStroke * 0.85f)
-            }
-
-            // 三层汉白玉祈谷坛台阶基座
-            drawRoundRect(
-                color = roofFill.copy(alpha = 0.42f),
-                topLeft = Offset(cx - w * 0.26f, h * 0.72f),
-                size = Size(w * 0.52f, h * 0.055f),
-                cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
-            )
-            drawRoundRect(
-                color = roofFill.copy(alpha = 0.48f),
-                topLeft = Offset(cx - w * 0.32f, h * 0.785f),
-                size = Size(w * 0.64f, h * 0.055f),
-                cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
-            )
-            drawRoundRect(
-                color = roofFill.copy(alpha = 0.54f),
-                topLeft = Offset(cx - w * 0.38f, h * 0.85f),
-                size = Size(w * 0.76f, h * 0.055f),
-                cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
-            )
-
-            // 4. 实时金虹激光全息衍射扫光
-            val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
-                (0.26f + 0.38f * tiltMag).coerceAtMost(0.66f)
-            } else {
-                0.20f
-            }
-            val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
-            val angle = (0.52 + tiltX * 0.42).toFloat()
-            val span = w * 0.86f
-            val dx = cos(angle) * span
-            val dy = sin(angle) * span
-
-            drawRect(
-                brush = Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0.00f to Color.Transparent,
-                        0.20f to Color(0xFFF59E0B).copy(alpha = holoAlpha * 0.72f),
-                        0.36f to Color(0xFFFB7185).copy(alpha = holoAlpha * 0.68f),
-                        0.50f to Color(0xFFFFFBEB).copy(alpha = (holoAlpha * 1.22f).coerceAtMost(0.88f)),
-                        0.66f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.74f),
-                        0.82f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.68f),
-                        1.00f to Color.Transparent
-                    ),
-                    start = Offset(bandCenter.x - dx, bandCenter.y - dy),
-                    end = Offset(bandCenter.x + dx, bandCenter.y + dy)
-                )
-            )
         }
-
-        // 精细金属防伪箔片倒角微框
-        drawRoundRect(
-            color = Color(0xFFFFFBEB).copy(alpha = 0.58f),
-            cornerRadius = corner,
-            style = Stroke(width = 0.65.dp.toPx())
-        )
-    }
+    )
 }
 
 /** Visa 真实背面同款：银白金属全息箔片 + 展翅飞鸽精细浮雕剪影与银虹镭射扫光。 */
 @Composable
 private fun VisaPearlHologram(
-    tiltX: Float = 0f,
-    tiltY: Float = 0f,
-    enableDynamicLighting: Boolean = false,
+    tiltXProvider: () -> Float = { 0f },
+    tiltYProvider: () -> Float = { 0f },
+    dynamicLightingProvider: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val corner = CornerRadius(h * 0.16f, h * 0.16f)
-        val foilPath = Path().apply {
-            addRoundRect(RoundRect(0f, 0f, w, h, corner, corner, corner, corner))
-        }
-        val shiftX = tiltX * w * 0.48f
-        val shiftY = tiltY * h * 0.40f
-        val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
-
-        clipPath(foilPath) {
-            // 1. 银铬拉丝全息箔片底
-            drawRect(
-                brush = Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0.00f to Color(0xFFD5DCE6),
-                        0.30f to Color(0xFFF8FAFC),
-                        0.55f to Color(0xFFA2AEBF),
-                        0.82f to Color(0xFFE9EFF6),
-                        1.00f to Color(0xFFB7C2D1)
-                    ),
-                    start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
-                    end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
-                )
-            )
-
-            // 2. 细密防伪背景波纹线
-            val waveColor = Color(0xFF475569).copy(alpha = 0.12f)
-            val waveStroke = 0.45.dp.toPx()
-            for (i in 1..5) {
-                val y = h * (i / 6f)
-                drawLine(waveColor, Offset(0f, y), Offset(w, y), strokeWidth = waveStroke)
+    Box(
+        modifier = modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
+            val corner = CornerRadius(h * 0.16f, h * 0.16f)
+            val foilPath = Path().apply {
+                addRoundRect(RoundRect(0f, 0f, w, h, corner, corner, corner, corner))
             }
-
-            // 3. 展翅飞鸽精细金属浮雕（上扬双翼 + 羽梢刻痕 + 躯干 + 扇形尾羽）
+            val waveStroke = 0.45.dp.toPx()
             val doveBody = Path().apply {
-                // 鸽头与喙（朝右上方飞翔）
                 moveTo(w * 0.78f, h * 0.34f)
                 quadraticTo(w * 0.73f, h * 0.28f, w * 0.67f, h * 0.34f)
-                // 前翼上缘（优雅扬起）
                 quadraticTo(w * 0.56f, h * 0.14f, w * 0.34f, h * 0.14f)
-                // 翼尖羽梢折痕
                 quadraticTo(w * 0.42f, h * 0.28f, w * 0.30f, h * 0.30f)
                 quadraticTo(w * 0.40f, h * 0.40f, w * 0.46f, h * 0.46f)
-                // 扇形尾羽
                 lineTo(w * 0.22f, h * 0.62f)
                 quadraticTo(w * 0.30f, h * 0.70f, w * 0.44f, h * 0.64f)
-                // 腹部与下翼
                 quadraticTo(w * 0.56f, h * 0.76f, w * 0.64f, h * 0.80f)
                 quadraticTo(w * 0.62f, h * 0.62f, w * 0.68f, h * 0.50f)
                 quadraticTo(w * 0.74f, h * 0.42f, w * 0.78f, h * 0.34f)
                 close()
             }
-            drawPath(doveBody, color = Color(0xFF334155).copy(alpha = 0.48f))
-            drawPath(
-                doveBody,
-                color = Color.White.copy(alpha = 0.72f),
-                style = Stroke(width = 0.65.dp.toPx(), join = StrokeJoin.Round, cap = StrokeCap.Round)
-            )
-
-            // 翼面羽纹刻线
+            val doveStroke = Stroke(width = 0.65.dp.toPx(), join = StrokeJoin.Round, cap = StrokeCap.Round)
+            val featherWidth = 0.5.dp.toPx()
+            val rimStroke = Stroke(width = 0.65.dp.toPx())
+            val waveColor = Color(0xFF475569).copy(alpha = 0.12f)
+            val doveFill = Color(0xFF334155).copy(alpha = 0.48f)
+            val doveOutline = Color.White.copy(alpha = 0.72f)
             val featherColor = Color.White.copy(alpha = 0.55f)
-            val fw = 0.5.dp.toPx()
-            drawLine(featherColor, Offset(w * 0.44f, h * 0.24f), Offset(w * 0.56f, h * 0.42f), strokeWidth = fw)
-            drawLine(featherColor, Offset(w * 0.38f, h * 0.32f), Offset(w * 0.52f, h * 0.46f), strokeWidth = fw)
 
-            // 4. 银虹激光衍射扫光
-            val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
-                (0.26f + 0.38f * tiltMag).coerceAtMost(0.66f)
-            } else {
-                0.20f
-            }
-            val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
-            val angle = (0.55 + tiltX * 0.45).toFloat()
-            val span = w * 0.86f
-            val dx = cos(angle) * span
-            val dy = sin(angle) * span
+            onDrawBehind {
+                val tiltX = tiltXProvider()
+                val tiltY = tiltYProvider()
+                val enableDynamicLighting = dynamicLightingProvider()
+                val shiftX = tiltX * w * 0.48f
+                val shiftY = tiltY * h * 0.40f
+                val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
 
-            drawRect(
-                brush = Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0.00f to Color.Transparent,
-                        0.22f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.82f),
-                        0.40f to Color(0xFFA78BFA).copy(alpha = holoAlpha * 0.80f),
-                        0.54f to Color.White.copy(alpha = (holoAlpha * 1.18f).coerceAtMost(0.86f)),
-                        0.72f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.74f),
-                        1.00f to Color.Transparent
-                    ),
-                    start = Offset(bandCenter.x - dx, bandCenter.y - dy),
-                    end = Offset(bandCenter.x + dx, bandCenter.y + dy)
+                clipPath(foilPath) {
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFFD5DCE6),
+                                0.30f to Color(0xFFF8FAFC),
+                                0.55f to Color(0xFFA2AEBF),
+                                0.82f to Color(0xFFE9EFF6),
+                                1.00f to Color(0xFFB7C2D1)
+                            ),
+                            start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
+                            end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
+                        )
+                    )
+
+                    for (i in 1..5) {
+                        val y = h * (i / 6f)
+                        drawLine(waveColor, Offset(0f, y), Offset(w, y), strokeWidth = waveStroke)
+                    }
+
+                    drawPath(doveBody, color = doveFill)
+                    drawPath(doveBody, color = doveOutline, style = doveStroke)
+
+                    drawLine(featherColor, Offset(w * 0.44f, h * 0.24f), Offset(w * 0.56f, h * 0.42f), strokeWidth = featherWidth)
+                    drawLine(featherColor, Offset(w * 0.38f, h * 0.32f), Offset(w * 0.52f, h * 0.46f), strokeWidth = featherWidth)
+
+                    val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
+                        (0.26f + 0.38f * tiltMag).coerceAtMost(0.66f)
+                    } else {
+                        0.20f
+                    }
+                    val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
+                    val angle = (0.55 + tiltX * 0.45).toFloat()
+                    val span = w * 0.86f
+                    val dx = cos(angle) * span
+                    val dy = sin(angle) * span
+
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color.Transparent,
+                                0.22f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.82f),
+                                0.40f to Color(0xFFA78BFA).copy(alpha = holoAlpha * 0.80f),
+                                0.54f to Color.White.copy(alpha = (holoAlpha * 1.18f).coerceAtMost(0.86f)),
+                                0.72f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.74f),
+                                1.00f to Color.Transparent
+                            ),
+                            start = Offset(bandCenter.x - dx, bandCenter.y - dy),
+                            end = Offset(bandCenter.x + dx, bandCenter.y + dy)
+                        )
+                    )
+                }
+
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.62f),
+                    cornerRadius = corner,
+                    style = rimStroke
                 )
-            )
+            }
         }
-
-        drawRoundRect(
-            color = Color.White.copy(alpha = 0.62f),
-            cornerRadius = corner,
-            style = Stroke(width = 0.65.dp.toPx())
-        )
-    }
+    )
 }
 
 @Composable

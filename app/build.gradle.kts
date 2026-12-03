@@ -28,8 +28,8 @@ android {
         applicationId = "com.personal.cardvault"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     signingConfigs {
@@ -53,11 +53,42 @@ android {
             applicationIdSuffix = ".proto"
         }
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            providers.gradleProperty("cardvault.releaseSuffix")
+                .orNull
+                ?.takeIf(String::isNotBlank)
+                ?.let { applicationIdSuffix = it }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (releaseRequested) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+    }
+
+    androidResources {
+        localeFilters += listOf("zh", "zh-rCN", "en")
+    }
+
+    packaging {
+        resources {
+            excludes += listOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "META-INF/*.version",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+            )
+        }
+    }
+
+    defaultConfig {
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
     }
 
@@ -84,7 +115,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-process:2.11.0")
-    implementation("androidx.navigation:navigation-compose:2.10.2")
     implementation("androidx.room:room-runtime:2.8.5")
     implementation("androidx.room:room-ktx:2.8.5")
     ksp("androidx.room:room-compiler:2.8.5")

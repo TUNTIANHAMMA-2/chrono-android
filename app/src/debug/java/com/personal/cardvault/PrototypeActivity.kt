@@ -20,7 +20,9 @@ import android.view.WindowManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
+import kotlin.coroutines.cancellation.CancellationException
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
@@ -150,6 +152,13 @@ class PrototypeActivity : FragmentActivity() {
                 }
             }
             if (showPreview) {
+                PredictiveBackHandler(enabled = true) { progressFlow ->
+                    try {
+                        progressFlow.collect { }
+                        showPreview = false
+                    } catch (_: CancellationException) {
+                    }
+                }
                 Column {
                     Button(onClick = { showPreview = false }) { Text("返回原型") }
                     DebugPreviewHubScreen()

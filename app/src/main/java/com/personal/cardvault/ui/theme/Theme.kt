@@ -8,6 +8,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 
@@ -120,13 +121,15 @@ fun CardVaultTheme(
 ) {
     val darkTheme = resolveDarkTheme(darkMode)
     val context = LocalContext.current
-    val colorScheme = resolveCardVaultColorScheme(
-        context = context,
-        themePreset = themePreset,
-        darkTheme = darkTheme,
-        amoledDark = amoledDark,
-        customSeedArgb = customSeedArgb,
-    )
+    val colorScheme = remember(context, themePreset, darkTheme, amoledDark, customSeedArgb) {
+        resolveCardVaultColorScheme(
+            context = context,
+            themePreset = themePreset,
+            darkTheme = darkTheme,
+            amoledDark = amoledDark,
+            customSeedArgb = customSeedArgb,
+        )
+    }
 
     MaterialTheme(
         colorScheme = colorScheme,

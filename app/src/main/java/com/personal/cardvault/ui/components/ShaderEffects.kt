@@ -110,6 +110,7 @@ fun StudioSpotlightBackground(
     Box(modifier = modifier) {
         if (useAgsl) {
             val shader = remember { RuntimeShader(STUDIO_SPOTLIGHT_AGSL) }
+            val shaderBrush = remember(shader) { ShaderBrush(shader) }
             Canvas(modifier = Modifier.matchParentSize()) {
                 shader.setFloatUniform("uSize", size.width.coerceAtLeast(1f), size.height.coerceAtLeast(1f))
                 shader.setFloatUniform("uLightOffset", tiltX.coerceIn(-1f, 1f), tiltY.coerceIn(-1f, 1f))
@@ -121,7 +122,7 @@ fun StudioSpotlightBackground(
                     accentColor.alpha
                 )
                 shader.setFloatUniform("uGrainAmount", grainAmount)
-                drawRect(brush = ShaderBrush(shader))
+                drawRect(brush = shaderBrush)
             }
         } else {
             // Compose Preview 回退渲染（保持同样的暗房聚光灯构图）
@@ -174,16 +175,20 @@ private val cachedGrainBrush: ShaderBrush by lazy {
 @Composable
 fun CardFilmGrainOverlay(
     alpha: Float = 0.045f,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    alphaProvider: (() -> Float)? = null
 ) {
-    if (LocalInspectionMode.current || alpha <= 0.002f) {
+    if (LocalInspectionMode.current || (alphaProvider == null && alpha <= 0.002f)) {
         return
     }
     Canvas(modifier = modifier) {
-        drawRect(
-            brush = cachedGrainBrush,
-            alpha = alpha.coerceIn(0f, 0.15f)
-        )
+        val effectiveAlpha = alphaProvider?.invoke() ?: alpha
+        if (effectiveAlpha > 0.002f) {
+            drawRect(
+                brush = cachedGrainBrush,
+                alpha = effectiveAlpha.coerceIn(0f, 0.15f)
+            )
+        }
     }
 }
 

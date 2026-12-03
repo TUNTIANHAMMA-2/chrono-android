@@ -36,6 +36,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +66,7 @@ import java.time.temporal.ChronoUnit
 /**
  * 事项卡片展示数据模型（纯界面层模型）。
  */
+@Immutable
 data class ExpiryItemUiModel(
     val id: Int,
     val name: String,

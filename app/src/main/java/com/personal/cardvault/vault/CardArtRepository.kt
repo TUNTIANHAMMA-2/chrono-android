@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,7 @@ import java.net.URLEncoder
 import java.util.UUID
 
 /** 远端卡面候选条目（来自自建 CardFace 服务聚合的 cardfacedb.com / aircards.org / 审核共享库）。 */
+@Immutable
 @Serializable
 data class RemoteCardSkin(
     val id: String,
@@ -66,7 +68,7 @@ class CardArtRepository(
         if (artFileName.isBlank()) return@withContext null
         val file = File(artDir, File(artFileName).name)
         if (!file.exists()) return@withContext null
-        decodeSampledBitmap(file.readBytes())?.asImageBitmap()
+        decodeSampledFileBitmap(file.absolutePath, maxWidth = 1200)?.asImageBitmap()
     }
 
     /** 从系统相册 / SAF URI 导入用户本地或 AI 生成的卡面图片，保存为本地 WebP 并返回文件名。 */
@@ -216,6 +218,18 @@ class CardArtRepository(
             bitmap.compress(Bitmap.CompressFormat.WEBP, 95, fos)
         }
         return fileName
+    }
+
+    private fun decodeSampledFileBitmap(filePath: String, maxWidth: Int = 1200): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(filePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > maxWidth) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return BitmapFactory.decodeFile(filePath, opts)
     }
 
     private fun decodeSampledBitmap(bytes: ByteArray, maxWidth: Int = 1920): Bitmap? {

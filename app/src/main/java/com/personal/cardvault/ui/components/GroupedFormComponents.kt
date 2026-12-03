@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -313,6 +314,7 @@ fun MonthYearWheelPickerSheet(
     }
 }
 
+@Immutable
 data class QuickDatePreset(
     val label: String,
     val date: LocalDate?,

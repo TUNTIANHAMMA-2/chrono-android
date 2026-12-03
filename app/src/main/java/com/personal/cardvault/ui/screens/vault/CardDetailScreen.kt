@@ -71,6 +71,7 @@ fun CardDetailScreen(
     artBitmap: ImageBitmap? = null,
     isNumberMasked: Boolean = true,
     isCvvMasked: Boolean = true,
+    enableMotionEffects: Boolean = true,
     onToggleNumberMask: () -> Unit = {},
     onToggleCvvMask: () -> Unit = {},
     onCopyNumber: () -> Unit = {},
@@ -143,9 +144,9 @@ fun CardDetailScreen(
                     flipAxis = CardFlipAxis.HORIZONTAL,
                     dragToFlip = true,
                     tapToFlip = true,
-                    enablePeekHint = true,
+                    enablePeekHint = enableMotionEffects,
                     peekKey = "$name|$number",
-                    enableGyroTilt = true,
+                    enableGyroTilt = enableMotionEffects,
                     flipped = isCardFlipped,
                     onFlippedChange = { isCardFlipped = it }
                 )

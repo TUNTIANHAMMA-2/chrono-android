@@ -1,6 +1,7 @@
 package com.personal.cardvault.vault
 
 import android.content.res.AssetManager
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.BufferedReader
@@ -10,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
 
 /** 离线 BIN 解析结果（支持前 8 位优先、前 6 位兜底）。 */
+@Immutable
 data class BinInfo(
     val bin: String,
     val brand: String,
