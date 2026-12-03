@@ -1,5 +1,6 @@
 package com.personal.cardvault.ui.components
 
+import android.graphics.BlurMaskFilter
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import java.util.Collections
 import java.util.WeakHashMap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -369,8 +371,66 @@ fun FlippableCardFace(
         artBitmap?.let(::extractMonetBackPalette) ?: presetPalette(preset)
     }
 
+    // 复用底层柔和投影画笔，避免 3D 透视旋转层直接设置 RenderNode.shadowElevation 触发 Skia/HWUI 阴影畸变与硬边裁切
+    val shadowPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.FILL
+        }
+    }
+    val lastShadowBlurPx = remember { FloatArray(1) { -1f } }
+
     Box(
-        modifier = modifier.then(gestureModifier)
+        modifier = modifier
+            .then(gestureModifier)
+            .drawBehind {
+                val flipShadowScale = (1f - abs(currentFlipGlint())).coerceIn(0f, 1f).let { it * it }
+                val externalShadowScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
+                val effectiveElevationDp = elevation.value * flipShadowScale * externalShadowScale
+                if (effectiveElevationDp <= 0.25f) return@drawBehind
+
+                val elevationFactor = (effectiveElevationDp / 12f).coerceIn(0f, 1.25f)
+                val blurPx = (effectiveElevationDp * 0.85f).dp.toPx().coerceIn(1f, 10.5.dp.toPx())
+                val quantizedBlurPx = round(blurPx * 2f) * 0.5f
+                if (quantizedBlurPx != lastShadowBlurPx[0]) {
+                    lastShadowBlurPx[0] = quantizedBlurPx
+                    shadowPaint.maskFilter = BlurMaskFilter(quantizedBlurPx, BlurMaskFilter.Blur.NORMAL)
+                }
+
+                val shadowAlpha = (
+                    0.18f * elevationFactor.coerceAtMost(1f) +
+                        0.03f * (elevationFactor - 1f).coerceAtLeast(0f)
+                    ).coerceIn(0f, 0.22f)
+                shadowPaint.color = android.graphics.Color.argb((shadowAlpha * 255f).toInt(), 0, 0, 0)
+
+                val rotYRad = currentTotalRotY() * (PI / 180.0)
+                val rotXRad = currentTotalRotX() * (PI / 180.0)
+                val widthScale = abs(cos(rotYRad)).toFloat().coerceIn(0.18f, 1f)
+                val heightScale = abs(cos(rotXRad)).toFloat().coerceIn(0.75f, 1f)
+
+                val insetX = 3.dp.toPx()
+                val insetTop = 3.dp.toPx()
+                val insetBottom = 2.5.dp.toPx()
+                val offsetYPx = (effectiveElevationDp * 0.36f).dp.toPx().coerceAtMost(4.5.dp.toPx())
+
+                val halfW = ((size.width - insetX * 2f) * widthScale * 0.5f).coerceAtLeast(1f)
+                val halfH = ((size.height - insetTop - insetBottom) * heightScale * 0.5f).coerceAtLeast(1f)
+                val centerX = size.width * 0.5f - sin(rotYRad).toFloat() * 3.5.dp.toPx()
+                val centerY = size.height * 0.5f +
+                    (insetTop - insetBottom) * 0.5f +
+                    offsetYPx +
+                    sin(rotXRad).toFloat() * 2.5.dp.toPx()
+                val cornerRadius = (minOf(size.width, size.height) * 0.05f).coerceAtMost(minOf(halfW, halfH))
+
+                drawContext.canvas.nativeCanvas.drawRoundRect(
+                    centerX - halfW,
+                    centerY - halfH,
+                    centerX + halfW,
+                    centerY + halfH,
+                    cornerRadius,
+                    cornerRadius,
+                    shadowPaint
+                )
+            }
     ) {
         // 真实 ISO ID-1 比例卡片物理厚度层（3.0dp，10 层亚像素连续切边；自动保持与卡面一致的明暗亮度，浅色卡绝不发黑）
         if (isEdgeVisible) {
@@ -482,13 +542,9 @@ fun FlippableCardFace(
                 .fillMaxWidth()
                 .graphicsLayer {
                     val totalRotY = currentTotalRotY()
-                    val flipShadowScale = (1f - abs(currentFlipGlint())).coerceIn(0f, 1f).let { it * it }
-                    val externalShadowScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
                     cameraDistance = 16f * density
                     rotationY = if (showingBack) totalRotY + 180f else totalRotY
                     rotationX = currentTotalRotX()
-                    shadowElevation = (elevation * flipShadowScale * externalShadowScale).toPx()
-                    shape = StandardCardShape
                 }
         ) {
             if (!showingBack) {
