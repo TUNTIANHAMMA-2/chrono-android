@@ -3,6 +3,7 @@ package com.personal.cardvault.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,13 +40,16 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -53,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.personal.cardvault.ui.theme.tnum
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.time.LocalDate
 import java.time.Year
 import java.time.YearMonth
@@ -519,27 +524,59 @@ fun WheelColumn(
     modifier: Modifier = Modifier,
 ) {
     val itemHeight = 44.dp
+    val itemHeightPx = with(LocalDensity.current) { itemHeight.toPx() }
     val initialIndex = items.indexOf(selectedItem).coerceAtLeast(0)
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
     val flingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
+    val isDragged by listState.interactionSource.collectIsDraggedAsState()
 
-    val centerIndex by remember(items) {
+    val centerIndex by remember(items, itemHeightPx) {
         derivedStateOf {
             val idx = listState.firstVisibleItemIndex +
-                if (listState.firstVisibleItemScrollOffset > 40) 1 else 0
+                if (listState.firstVisibleItemScrollOffset > itemHeightPx / 2f) 1 else 0
             idx.coerceIn(0, (items.lastIndex).coerceAtLeast(0))
         }
     }
 
-    LaunchedEffect(centerIndex, items) {
-        items.getOrNull(centerIndex)?.let(onSelectedChange)
+    var userScrollPending by remember { mutableStateOf(false) }
+    var programmaticTargetIndex by remember { mutableStateOf<Int?>(null) }
+    val latestItems by rememberUpdatedState(items)
+    val latestOnSelectedChange by rememberUpdatedState(onSelectedChange)
+
+    LaunchedEffect(isDragged) {
+        if (isDragged) {
+            userScrollPending = true
+            programmaticTargetIndex = null
+        }
     }
 
-    // 当快捷按钮从外部改变选中项时，平滑滚动到对应位置
+    // 仅在用户主动拖拽/惯性滚动期间回写选中项，避免程序化滚动中途帧或月份天数变更反向覆写快捷预设值
+    LaunchedEffect(listState) {
+        snapshotFlow { Triple(centerIndex, listState.isScrollInProgress, userScrollPending) }
+            .distinctUntilChanged()
+            .collect { (idx, scrolling, pending) ->
+                if (pending && programmaticTargetIndex == null) {
+                    latestItems.getOrNull(idx)?.let(latestOnSelectedChange)
+                    if (!scrolling && !isDragged) {
+                        userScrollPending = false
+                    }
+                }
+            }
+    }
+
+    // 当快捷按钮或月份夹紧从外部改变选中项时，平滑完整滚动到对应位置
     LaunchedEffect(selectedItem, items) {
         val targetIndex = items.indexOf(selectedItem)
-        if (targetIndex >= 0 && targetIndex != centerIndex && !listState.isScrollInProgress) {
-            listState.animateScrollToItem(targetIndex)
+        if (targetIndex >= 0 && targetIndex != centerIndex && !isDragged) {
+            userScrollPending = false
+            programmaticTargetIndex = targetIndex
+            try {
+                listState.animateScrollToItem(targetIndex)
+            } finally {
+                if (programmaticTargetIndex == targetIndex) {
+                    programmaticTargetIndex = null
+                }
+            }
         }
     }
 
