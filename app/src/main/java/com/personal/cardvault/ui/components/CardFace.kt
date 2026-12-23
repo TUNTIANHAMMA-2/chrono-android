@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
@@ -70,9 +71,11 @@ import java.util.Collections
 import java.util.WeakHashMap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -189,7 +192,8 @@ fun FlippableCardFace(
     elevationScaleProvider: (() -> Float)? = null,
     externalTiltXProvider: (() -> Float)? = null,
     externalTiltYProvider: (() -> Float)? = null,
-    externalYawDegProvider: (() -> Float)? = null
+    externalYawDegProvider: (() -> Float)? = null,
+    externalPitchDegProvider: (() -> Float)? = null
 ) {
     val scope = rememberCoroutineScope()
     val flipAnim = remember(initialFlipped) { Animatable(if (flipped ?: initialFlipped) 180f else 0f) }
@@ -356,7 +360,8 @@ fun FlippableCardFace(
     fun currentGyroYawDeg(): Float = if (enableGyroTilt) gyroTilt.roll * 12f else 0f
     fun currentExternalYawDeg(): Float = externalYawDegProvider?.invoke() ?: 0f
     fun currentTotalRotY(): Float = currentRawAngle() + currentGyroYawDeg() + currentExternalYawDeg()
-    fun currentTotalRotX(): Float = if (enableGyroTilt) -gyroTilt.pitch * 9.5f else 0f
+    fun currentTotalRotX(): Float =
+        (if (enableGyroTilt) -gyroTilt.pitch * 9.5f else 0f) + (externalPitchDegProvider?.invoke() ?: 0f)
 
     val showingBack by remember(enableGyroTilt, externalYawDegProvider) {
         derivedStateOf { isBackAngle(currentTotalRotY()) }
@@ -409,39 +414,68 @@ fun FlippableCardFace(
                     scaleY = flipClearanceScale
                 }
         ) {
-            // 第 0 层：与卡片严格共享 3D 透视梯形的柔和三层底影（任意倾斜与翻转角度下四边严丝合缝，绝不在远端侧边错位露黑）
+            // 第 0 层：与卡片严格共享 3D 透视梯形的柔和三层底影
+            // 关键修复：
+            // 1) 通过 layout 外扩子层 RenderNode 自身布局尺寸 (+padX*2, +padTop+padBottom) 并偏移 (-padX, -padTop)，
+            //    同时保持父节点占位尺寸不变，且 graphicsLayer.alpha 恒为 1f（淡出改由着色器 strength 承担），
+            //    彻底杜绝 Android HWUI 在 alpha < 1f 时创建卡片尺寸离屏层把柔和阴影生硬裁成刀切方框！
+            // 2) 通过 TransformOrigin 将 3D 旋转枢轴精确锚定回卡片几何中心，保证透视梯形与卡片 100% 重合。
             if (elevation.value > 0.2f) {
+                val shadowPadX = 28.dp
+                val shadowPadTop = 14.dp
+                val shadowPadBottom = 32.dp
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(STANDARD_CARD_ASPECT_RATIO)
-                        .graphicsLayer {
-                            val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1.15f) ?: 1f
-                            if (extScale <= 0.02f) {
-                                alpha = 0f
-                            } else {
-                                val yaw = currentTotalRotY()
-                                val cosY = cos(yaw * (PI / 180.0)).toFloat()
-                                val elevFactor = (elevation.value / 18f).coerceIn(0.40f, 1.20f)
-                                cameraDistance = 26f * density
-                                rotationY = yaw
-                                scaleX = 0.975f
-                                scaleY = 0.960f
-                                translationX = -currentShadowRoll() * 3.5.dp.toPx()
-                                translationY = (10.5.dp.toPx() * elevFactor) - currentShadowPitch() * 2.5.dp.toPx()
-                                alpha = ((0.22f + 0.78f * cosY * cosY) * extScale).coerceIn(0f, 1f)
+                        .layout { measurable, constraints ->
+                            val cardW = constraints.maxWidth
+                            val cardH = constraints.maxHeight
+                            val padXPx = shadowPadX.roundToPx()
+                            val padTopPx = shadowPadTop.roundToPx()
+                            val padBottomPx = shadowPadBottom.roundToPx()
+                            val quadW = (cardW + padXPx * 2).coerceAtLeast(1)
+                            val quadH = (cardH + padTopPx + padBottomPx).coerceAtLeast(1)
+                            val placeable = measurable.measure(Constraints.fixed(quadW, quadH))
+                            layout(cardW, cardH) {
+                                placeable.placeRelative(-padXPx, -padTopPx)
                             }
+                        }
+                        .graphicsLayer {
+                            val yaw = currentTotalRotY()
+                            val elevFactor = (elevation.value / 18f).coerceIn(0.40f, 1.20f)
+                            val padTopPx = shadowPadTop.toPx()
+                            val padBottomPx = shadowPadBottom.toPx()
+                            val quadH = size.height.coerceAtLeast(1f)
+                            val cardCenterY = padTopPx + (quadH - padTopPx - padBottomPx) * 0.5f
+                            transformOrigin = TransformOrigin(0.5f, (cardCenterY / quadH).coerceIn(0.1f, 0.9f))
+                            cameraDistance = 26f * density
+                            rotationY = yaw
+                            scaleX = 0.980f
+                            scaleY = 0.965f
+                            translationX = -currentShadowRoll() * 3.5.dp.toPx()
+                            translationY = (10.5.dp.toPx() * elevFactor) - currentShadowPitch() * 2.5.dp.toPx()
+                            // 严禁在此设置 alpha < 1f（会触发 HWUI 离屏裁切）；淡出完全交由着色器 strength 控制
                         }
                         .cardLocalSoftShadow(
                             elevation = elevation,
                             tintColor = shadowTintColor,
-                            elevationScaleProvider = elevationScaleProvider
+                            elevationScaleProvider = elevationScaleProvider,
+                            alphaMultiplierProvider = {
+                                val yaw = currentTotalRotY()
+                                val cosY = cos(yaw * (PI / 180.0)).toFloat()
+                                (0.16f + 0.84f * cosY * cosY).coerceIn(0f, 1f)
+                            },
+                            padXDp = shadowPadX,
+                            padTopDp = shadowPadTop,
+                            padBottomDp = shadowPadBottom
                         )
                 )
             }
 
             val maxThicknessDp = 2.8.dp
-            // 真实中平面连续卡片厚度层（z ∈ [-T/2, +T/2]，8 层亚像素切片与主卡面共用完全相同的纯 Y 轴旋转角，绝不反向错位或 90° 跳变）
+            // 真实中平面连续卡片厚度层（z ∈ [-T/2, +T/2]，8 层亚像素切片与主卡面共用完全相同的纯 Y 轴旋转角）：
+            // 根据当前观察的是正面还是背面动态调整符号与前后切片绘制顺序，使厚度永远严格落在近镜侧并贴合真实实体卡身，绝不反向或双边漏白！
             if (flipEnabled || enableGyroTilt || externalYawDegProvider != null) {
                 val layerCount = 8
                 val edgeColors = remember(edgePalette) {
@@ -513,12 +547,16 @@ fun FlippableCardFace(
                                 if (edgeVis <= 0.085f) {
                                     alpha = 0f
                                 } else {
+                                    // Android Compose 绕 Y 轴正向旋转（rotationY > 0）时：
+                                    // 卡片局部 +Z 法线旋转后指向屏幕 +X（右侧），右侧旋向远端、左侧旋向近端，
+                                    // 因此屏幕 X 投影为 +z * sin(yaw)：主卡面位于前端（+0.5*T 向右，背面 -0.5*T 向左），
+                                    // 厚度切片则自然严格落在“旋向镜头的近侧边缘”之后方！
                                     cameraDistance = 26f * density
                                     rotationY = yaw
-                                    scaleX = 0.9985f
-                                    scaleY = 0.9985f
-                                    // 修正法线方向符号（-z * sinY），使厚度严格显露在面向镜头的近侧边缘而非隐藏远侧
-                                    translationX = -zSignedFrac * maxThicknessDp.toPx() * sinY
+                                    // 上下高度微缩 0.25%，避免 3D 俯仰抗锯齿在顶/底边与主卡面之间产生细微杂边
+                                    scaleX = 0.999f
+                                    scaleY = 0.9975f
+                                    translationX = zSignedFrac * maxThicknessDp.toPx() * sinY
                                     alpha = ((edgeVis - 0.085f) / 0.16f).coerceIn(0f, 1f)
                                     shape = StandardCardShape
                                     clip = true
@@ -575,7 +613,7 @@ fun FlippableCardFace(
                         val faceZSign = if (isBackAngle(yaw)) -0.5f else 0.5f
                         cameraDistance = 26f * density
                         rotationY = yaw
-                        translationX = -faceZSign * maxThicknessDp.toPx() * sinY * thicknessFade
+                        translationX = faceZSign * maxThicknessDp.toPx() * sinY * thicknessFade
                     }
             ) {
                 if (!showingBack) {
@@ -912,7 +950,7 @@ fun CardFaceBackSurface(
     Surface(
         shape = StandardCardShape,
         color = Color.Transparent,
-        border = BorderStroke(0.75.dp, fgColor.copy(alpha = 0.12f)),
+        border = BorderStroke(0.5.dp, fgColor.copy(alpha = 0.08f)),
         shadowElevation = elevation,
         modifier = modifier
             .fillMaxWidth()

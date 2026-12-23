@@ -78,6 +78,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -86,6 +87,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.personal.cardvault.ui.components.Preview
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.zIndex
@@ -104,7 +106,7 @@ import com.personal.cardvault.ui.components.FlippableCardFace
 import com.personal.cardvault.ui.components.NavTab
 import com.personal.cardvault.ui.components.STANDARD_CARD_ASPECT_RATIO
 import com.personal.cardvault.ui.components.SensitiveFieldRow
-import com.personal.cardvault.ui.components.cardPhysicalDropShadow
+import com.personal.cardvault.ui.components.cardLocalSoftShadow
 import com.personal.cardvault.ui.components.cardSpotlightAccentColor
 import com.personal.cardvault.ui.components.rememberCardTiltState
 import com.personal.cardvault.ui.theme.tnum
@@ -809,17 +811,45 @@ private fun VaultWalletStackContent(
                                 }
                             }
                         }
-                        .cardPhysicalDropShadow(
-                            elevation = 20.dp,
-                            tintColor = cardShadowTint,
-                            totalRotYProvider = { if (enableMotionEffects && currentFocusStrength() > 0.2f) stackTilt.roll * 5f * currentFocusStrength() else 0f },
-                            totalRotXProvider = { if (enableMotionEffects && currentFocusStrength() > 0.2f) -stackTilt.pitch * 4f * currentFocusStrength() else 0f },
-                            lightXProvider = ::currentStackLightX,
-                            lightYProvider = ::currentStackLightY,
-                            elevationScaleProvider = { if (isDragging) 1.18f else currentFocusStrength() }
-                        )
                         .then(dragModifier)
                 ) {
+                    // 独立无裁切外扩阴影子层（与 3D 卡面保持同样方案，彻底规避 HWUI 按卡片轮廓裁切阴影）
+                    val stackPadX = 28.dp
+                    val stackPadTop = 14.dp
+                    val stackPadBottom = 36.dp
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(STANDARD_CARD_ASPECT_RATIO)
+                            .layout { measurable, constraints ->
+                                val cardW = constraints.maxWidth
+                                val cardH = constraints.maxHeight
+                                val padXPx = stackPadX.roundToPx()
+                                val padTopPx = stackPadTop.roundToPx()
+                                val padBottomPx = stackPadBottom.roundToPx()
+                                val quadW = (cardW + padXPx * 2).coerceAtLeast(1)
+                                val quadH = (cardH + padTopPx + padBottomPx).coerceAtLeast(1)
+                                val placeable = measurable.measure(Constraints.fixed(quadW, quadH))
+                                layout(cardW, cardH) {
+                                    placeable.placeRelative(-padXPx, -padTopPx)
+                                }
+                            }
+                            .graphicsLayer {
+                                val focusStrength = currentFocusStrength()
+                                val activeElev = if (isDragging) 1.18f else focusStrength
+                                translationX = -currentStackLightX().coerceIn(-1f, 1f) * 3.2.dp.toPx()
+                                translationY = (10.dp.toPx() * activeElev.coerceIn(0.4f, 1.2f)) -
+                                    currentStackLightY().coerceIn(-1f, 1f) * 2.2.dp.toPx()
+                            }
+                            .cardLocalSoftShadow(
+                                elevation = 20.dp,
+                                tintColor = cardShadowTint,
+                                elevationScaleProvider = { if (isDragging) 1.18f else currentFocusStrength() },
+                                padXDp = stackPadX,
+                                padTopDp = stackPadTop,
+                                padBottomDp = stackPadBottom
+                            )
+                    )
                     // 无限循环 2D 平放正面展示，滑动与倾斜实时联动影棚高光与莫奈投影，长按可上下拖动排序
                     CardFaceSurface(
                         name = card.name,
@@ -1252,7 +1282,8 @@ private fun VaultGoogleWalletContent(
                         ""
                     }
 
-                    Box(modifier = Modifier.padding(top = 18.dp, bottom = 28.dp)) {
+                    // 顶部留足 3D 俯仰+翻转透视避让区，底部留足柔和三层半影延展区（42dp），绝无边缘裁切
+                    Box(modifier = Modifier.padding(top = 20.dp, bottom = 42.dp)) {
                         FlippableCardFace(
                             name = card.name,
                             issuer = card.issuer,

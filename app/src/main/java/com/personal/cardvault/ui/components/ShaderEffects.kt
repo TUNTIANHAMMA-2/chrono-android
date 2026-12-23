@@ -26,7 +26,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -172,19 +171,19 @@ half4 main(float2 fragCoord) {
     float shadeStrength = mix(0.125, 0.068, isArt) * (0.62 + 0.55 * clamp(motion, 0.0, 1.0));
     float darkAlpha = shadowSide * shadeStrength;
 
-    // 4. 锐利精准 5% 圆角 SDF 金属微倒角追光（收窄为 0.75dp 极细发丝高光，杜绝宽泛白边与青绿色彩边）
+    // 4. 锐利精准 5% 圆角 SDF 金属微倒角追光（向内微缩 0.4dp 彻底远离抗锯齿外廓，避免透明混合边缘出现细白虚边）
     float2 halfBox = sz * 0.5;
     float2 pCenter = fragCoord - halfBox;
     float distEdge = -sdRoundBox(pCenter, halfBox, cornerR); // 卡面内部 > 0，边缘 = 0
 
-    float rOuter = max(distEdge - 0.35 * dpPx, 0.0) / (0.58 * dpPx);
-    float outerRimMask = exp(-rOuter * rOuter) * smoothstep(0.0, 0.35 * dpPx, distEdge);
+    float rOuter = max(distEdge - 0.85 * dpPx, 0.0) / (0.62 * dpPx);
+    float outerRimMask = exp(-rOuter * rOuter) * smoothstep(0.35 * dpPx, 0.95 * dpPx, distEdge);
 
     float2 edgeNormal = normalize(pCenter / max(halfBox, float2(1.0)) + float2(1e-4, 1e-4));
     float rimFacing = clamp(dot(edgeNormal, lightDir) * 0.5 + 0.5, 0.0, 1.0);
     float rimSpecular = rimFacing * rimFacing * rimFacing;
 
-    float rimLightAlpha = outerRimMask * (0.07 + 0.34 * rimSpecular + 0.12 * motion * rimSpecular);
+    float rimLightAlpha = outerRimMask * (0.04 + 0.24 * rimSpecular + 0.10 * motion * rimSpecular);
     float3 rimColor = float3(0.98, 0.99, 1.00);
 
     // 合并表面高光与边缘微倒角高光
@@ -289,6 +288,7 @@ half4 main(float2 fragCoord) {
         max(9.0 * dpPx, min(elevPx * 1.02, 18.0 * dpPx))
     );
 
+    // 根据卡片尺寸自适应扩展阴影安全画布（保证 sigma * 2.4 与偏移完整落入无裁切 RenderNode 内）
     float borderDist = min(
         min(fragCoord.x, uQuadSize.x - fragCoord.x),
         min(fragCoord.y, uQuadSize.y - fragCoord.y)
@@ -300,29 +300,29 @@ half4 main(float2 fragCoord) {
     float3 shadowRgb;
 
     if (isDark < 0.5) {
-        // 浅色暖纸主题：通透丝滑的三层悬浮影 + 柔和莫奈环境色温
-        float a1 = sContact * 0.16 * strength;
-        float a2 = sKey * 0.23 * strength;
-        float a3 = sAmbient * 0.15 * strength;
+        // 浅色暖纸主题：饱满立体、平滑消融的三层物理悬浮影 + 克制莫奈环境色温
+        float a1 = sContact * 0.21 * strength;
+        float a2 = sKey * 0.29 * strength;
+        float a3 = sAmbient * 0.19 * strength;
         outAlpha = (1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a3)) * windowFade;
 
-        float3 umbraColor = float3(0.045, 0.050, 0.075);
-        float3 penumbraColor = mix(float3(0.065, 0.075, 0.105), tint * 0.46, 0.36);
+        float3 umbraColor = float3(0.040, 0.045, 0.068);
+        float3 penumbraColor = mix(float3(0.060, 0.072, 0.105), tint * 0.44, 0.38);
         float penumbraRatio = clamp(a3 / max(a1 + a2 + a3, 1e-4), 0.0, 1.0);
         shadowRgb = mix(umbraColor, penumbraColor, penumbraRatio);
     } else {
-        // 深色 / 纯黑主题：深邃接触本影 + 柔和莫奈舞台底光晕
-        float aUmbra = (sContact * 0.34 + sKey * 0.40) * strength;
-        float aGlow = sAmbient * 0.22 * strength;
-        outAlpha = clamp(aUmbra + aGlow * (1.0 - aUmbra * 0.45), 0.0, 0.84) * windowFade;
+        // 深色 / 纯黑主题：深邃接触暗影 + 可感知的柔和莫奈环境光晕（即使在纯黑 OLED 上也能托起卡片立体悬浮感）
+        float aUmbra = (sContact * 0.38 + sKey * 0.42) * strength;
+        float aGlow = (sKey * 0.12 + sAmbient * 0.34) * strength;
+        outAlpha = clamp(aUmbra + aGlow * (1.0 - aUmbra * 0.35), 0.0, 0.88) * windowFade;
 
-        float3 glowTint = mix(float3(0.46, 0.52, 0.64), tint, 0.72) * 0.52;
-        float glowRatio = clamp(aGlow / max(aUmbra * 0.65 + aGlow, 1e-4), 0.0, 1.0);
-        shadowRgb = mix(float3(0.0, 0.0, 0.0), glowTint, glowRatio * (1.0 - sContact * 0.75));
+        float3 glowTint = mix(float3(0.55, 0.62, 0.78), tint, 0.76) * 0.68;
+        float glowRatio = clamp(aGlow / max(aUmbra * 0.50 + aGlow, 1e-4), 0.0, 1.0);
+        shadowRgb = mix(float3(0.0, 0.0, 0.0), glowTint, glowRatio * (1.0 - sContact * 0.68));
     }
 
     float dither = (hash12(floor(fragCoord)) - 0.5) * (1.1 / 255.0);
-    outAlpha = clamp(outAlpha + dither * step(0.003, outAlpha), 0.0, 0.85);
+    outAlpha = clamp(outAlpha + dither * step(0.003, outAlpha), 0.0, 0.88);
     float3 premul = clamp(shadowRgb * outAlpha, float3(0.0), float3(outAlpha));
 
     return half4(half3(premul), half(outAlpha));
@@ -474,13 +474,20 @@ internal fun CardPhysicalLightOverlay(
 }
 
 /**
- * 在卡片局部平面内绘制对称三层解析式柔和底影（供 3D 透视同步投影层直接复用，零每帧倾角重算）。
+ * 在卡片局部平面内绘制对称三层解析式柔和底影（供 3D 透视同步投影层直接复用）：
+ * - 显式接受 [alphaMultiplierProvider] 将翻转淡出系数合并进着色器 `strength` Uniform，
+ *   配合调用方显式外扩的无裁切 `RenderNode` 画布（`graphicsLayer.alpha` 恒为 1f），
+ *   彻底避免 Android HWUI 在 `alpha < 1f` 时分配卡片尺寸离屏层把阴影四边生硬裁成刀切方框！
  */
 @Composable
 internal fun Modifier.cardLocalSoftShadow(
     elevation: Dp,
     tintColor: Color,
-    elevationScaleProvider: (() -> Float)? = null
+    elevationScaleProvider: (() -> Float)? = null,
+    alphaMultiplierProvider: (() -> Float)? = null,
+    padXDp: Dp = 28.dp,
+    padTopDp: Dp = 14.dp,
+    padBottomDp: Dp = 32.dp
 ): Modifier {
     val isPreview = LocalInspectionMode.current
     val useAgsl = !isPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -494,24 +501,26 @@ internal fun Modifier.cardLocalSoftShadow(
         val shadowBrush = remember(shadowShader) { ShaderBrush(shadowShader) }
         return this.drawBehind {
             val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1.15f) ?: 1f
-            if (elevation.value <= 0.2f || extScale <= 0.02f) return@drawBehind
+            val alphaMult = alphaMultiplierProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
+            if (elevation.value <= 0.2f || extScale <= 0.02f || alphaMult <= 0.01f) return@drawBehind
 
             val effectiveElevDp = elevation.value * (0.40f + 0.60f * extScale)
             val elevPx = effectiveElevDp.dp.toPx()
-            val strength = ((effectiveElevDp / 16f).coerceIn(0.32f, 1.20f) * extScale)
+            val strength = ((effectiveElevDp / 16f).coerceIn(0.32f, 1.20f) * extScale * alphaMult)
 
-            // 配合外层 ~10dp 下沉平移与 42dp 分页底留白，总延伸 41.5dp < 42dp，边缘 14dp 平滑归零绝无裁切线
-            val padX = 28.dp.toPx()
-            val padTop = 14.dp.toPx()
-            val padBottom = 31.dp.toPx()
-            val quadW = size.width + padX * 2f
-            val quadH = size.height + padTop + padBottom
+            val padX = padXDp.toPx()
+            val padTop = padTopDp.toPx()
+            val padBottom = padBottomDp.toPx()
+            val quadW = size.width.coerceAtLeast(2f)
+            val quadH = size.height.coerceAtLeast(2f)
+            val cardW = (quadW - padX * 2f).coerceAtLeast(4f)
+            val cardH = (quadH - padTop - padBottom).coerceAtLeast(4f)
 
-            val halfW = (size.width * 0.5f).coerceAtLeast(2f)
-            val halfH = (size.height * 0.5f).coerceAtLeast(2f)
+            val halfW = (cardW * 0.5f).coerceAtLeast(2f)
+            val halfH = (cardH * 0.5f).coerceAtLeast(2f)
             val centerX = padX + halfW
             val centerY = padTop + halfH
-            val cornerPx = (minOf(size.width, size.height) * 0.05f).coerceAtMost(minOf(halfW, halfH))
+            val cornerPx = (minOf(cardW, cardH) * 0.05f).coerceAtMost(minOf(halfW, halfH))
 
             shadowShader.setFloatUniform("uQuadSize", quadW, quadH)
             shadowShader.setFloatUniform("uCardCenter", centerX, centerY)
@@ -532,116 +541,32 @@ internal fun Modifier.cardLocalSoftShadow(
                 1f
             )
 
-            translate(left = -padX, top = -padTop) {
-                drawRect(
-                    brush = shadowBrush,
-                    size = Size(quadW, quadH)
-                )
-            }
+            drawRect(
+                brush = shadowBrush,
+                size = Size(quadW, quadH)
+            )
         }
     } else {
         return this.drawBehind {
             val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
-            if (elevation.value <= 0.2f || extScale <= 0.02f) return@drawBehind
-            val corner = CornerRadius(minOf(size.width, size.height) * 0.05f)
+            val alphaMult = alphaMultiplierProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
+            val combined = extScale * alphaMult
+            if (elevation.value <= 0.2f || combined <= 0.02f) return@drawBehind
+            val padX = padXDp.toPx()
+            val padTop = padTopDp.toPx()
+            val cardW = (size.width - padX * 2f).coerceAtLeast(4f)
+            val cardH = (size.height - padTop - padBottomDp.toPx()).coerceAtLeast(4f)
+            val corner = CornerRadius(minOf(cardW, cardH) * 0.05f)
             drawRoundRect(
-                color = Color.Black.copy(alpha = 0.14f * extScale),
-                topLeft = Offset(4.dp.toPx(), 8.dp.toPx()),
-                size = Size(size.width - 8.dp.toPx(), size.height - 4.dp.toPx()),
+                color = Color.Black.copy(alpha = 0.14f * combined),
+                topLeft = Offset(padX + 4.dp.toPx(), padTop + 8.dp.toPx()),
+                size = Size(cardW - 8.dp.toPx(), cardH - 4.dp.toPx()),
                 cornerRadius = corner
             )
             drawRoundRect(
-                color = Color.Black.copy(alpha = 0.16f * extScale),
-                topLeft = Offset(2.dp.toPx(), 3.dp.toPx()),
-                size = Size(size.width - 4.dp.toPx(), size.height - 2.dp.toPx()),
-                cornerRadius = corner
-            )
-        }
-    }
-}
-
-/**
- * 为 2D 平面卡片（如叠放卡包焦点卡片）挂载向下柔和悬浮底影。
- */
-@Composable
-internal fun Modifier.cardPhysicalDropShadow(
-    elevation: Dp,
-    tintColor: Color,
-    totalRotYProvider: () -> Float,
-    totalRotXProvider: () -> Float,
-    lightXProvider: () -> Float,
-    lightYProvider: () -> Float,
-    elevationScaleProvider: (() -> Float)? = null
-): Modifier {
-    val isPreview = LocalInspectionMode.current
-    val useAgsl = !isPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    val bgColor = MaterialTheme.colorScheme.background
-    val isDarkSurface = (0.2126f * bgColor.red + 0.7152f * bgColor.green + 0.0722f * bgColor.blue) < 0.26f
-    val shadowShader = remember(useAgsl) {
-        if (useAgsl) runCatching { RuntimeShader(CARD_DROP_SHADOW_AGSL) }.getOrNull() else null
-    }
-
-    if (shadowShader != null) {
-        val shadowBrush = remember(shadowShader) { ShaderBrush(shadowShader) }
-        return this.drawBehind {
-            val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1.15f) ?: 1f
-            if (elevation.value <= 0.2f || extScale <= 0.02f) return@drawBehind
-
-            val effectiveElevDp = elevation.value * (0.40f + 0.60f * extScale)
-            val elevPx = effectiveElevDp.dp.toPx()
-            val strength = ((effectiveElevDp / 16f).coerceIn(0.32f, 1.20f) * extScale)
-
-            val padX = 28.dp.toPx()
-            val padTop = 14.dp.toPx()
-            val padBottom = 34.dp.toPx()
-            val quadW = size.width + padX * 2f
-            val quadH = size.height + padTop + padBottom
-
-            val shiftX = -lightXProvider().coerceIn(-1f, 1f) * 3.2.dp.toPx()
-            val shiftY = (9.5.dp.toPx() * (effectiveElevDp / 18f).coerceIn(0.4f, 1.2f)) -
-                lightYProvider().coerceIn(-1f, 1f) * 2.2.dp.toPx()
-
-            val halfW = (size.width * 0.5f * 0.975f).coerceAtLeast(2f)
-            val halfH = (size.height * 0.5f * 0.96f).coerceAtLeast(2f)
-            val centerX = padX + size.width * 0.5f
-            val centerY = padTop + size.height * 0.5f
-            val cornerPx = (minOf(size.width, size.height) * 0.05f).coerceAtMost(minOf(halfW, halfH))
-
-            shadowShader.setFloatUniform("uQuadSize", quadW, quadH)
-            shadowShader.setFloatUniform("uCardCenter", centerX, centerY)
-            shadowShader.setFloatUniform("uCardHalfSize", halfW, halfH)
-            shadowShader.setFloatUniform(
-                "uMetrics",
-                elevPx,
-                cornerPx,
-                if (isDarkSurface) 1f else 0f,
-                strength
-            )
-            shadowShader.setFloatUniform("uDpAndFade", 1.dp.toPx(), 14.dp.toPx())
-            shadowShader.setFloatUniform(
-                "uTintColor",
-                tintColor.red,
-                tintColor.green,
-                tintColor.blue,
-                1f
-            )
-
-            translate(left = -padX + shiftX, top = -padTop + shiftY) {
-                drawRect(
-                    brush = shadowBrush,
-                    size = Size(quadW, quadH)
-                )
-            }
-        }
-    } else {
-        return this.drawBehind {
-            val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
-            if (elevation.value <= 0.2f || extScale <= 0.02f) return@drawBehind
-            val corner = CornerRadius(minOf(size.width, size.height) * 0.05f)
-            drawRoundRect(
-                color = Color.Black.copy(alpha = 0.14f * extScale),
-                topLeft = Offset(4.dp.toPx(), 10.dp.toPx()),
-                size = Size(size.width - 8.dp.toPx(), size.height),
+                color = Color.Black.copy(alpha = 0.16f * combined),
+                topLeft = Offset(padX + 2.dp.toPx(), padTop + 3.dp.toPx()),
+                size = Size(cardW - 4.dp.toPx(), cardH - 2.dp.toPx()),
                 cornerRadius = corner
             )
         }

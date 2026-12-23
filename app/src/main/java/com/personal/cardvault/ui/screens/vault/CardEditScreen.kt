@@ -224,7 +224,7 @@ fun CardEditScreen(
                     elevation = 15.dp,
                     modifier = Modifier
                         .zIndex(10f)
-                        .padding(top = 14.dp, bottom = 10.dp),
+                        .padding(top = 16.dp, bottom = 22.dp),
                 )
 
                 if (hasArtActions) {

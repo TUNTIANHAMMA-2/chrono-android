@@ -127,7 +127,7 @@ fun CardDetailScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .zIndex(10f)
-                    .padding(top = 8.dp, bottom = 12.dp),
+                    .padding(top = 12.dp, bottom = 24.dp),
                 contentAlignment = Alignment.Center
             ) {
                 FlippableCardFace(
