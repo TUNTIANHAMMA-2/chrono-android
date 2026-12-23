@@ -43,7 +43,7 @@ import kotlin.math.sin
  * - 极细腻模拟胶片微颗粒（Analog Film Grain，~2.6% 亮度微噪点）
  * - 柔和光学暗角（CRT/Studio Vignette）
  */
-private const val STUDIO_SPOTLIGHT_AGSL = """
+internal const val STUDIO_SPOTLIGHT_AGSL = """
 uniform float2 uSize;
 uniform float2 uLightOffset;
 uniform half4 uAccent;
@@ -93,7 +93,7 @@ half4 main(float2 fragCoord) {
  * - 精确匹配 5% 圆角 SDF 的双侧金属/哑光切角追光与微色散虹彩；
  * - 单次预乘 SrcOver 混合同时完成高光提亮与背光压暗，零堆内存分配、零色带抖动。
  */
-private const val CARD_PHYSICAL_LIGHT_AGSL = """
+internal const val CARD_PHYSICAL_LIGHT_AGSL = """
 uniform float2 uSize;
 uniform float4 uLight;    // x: tiltX, y: tiltY, z: frostedIntensity, w: motionEnergy
 uniform float4 uSurface;  // x: isCustomArt(0/1), y: surfaceLuma(0..1), z: cornerRadiusPx, w: densityPx
@@ -230,7 +230,7 @@ half4 main(float2 fragCoord) {
  * - 翻转时横向保持居中落座（仅随真实握持倾角微幅平移），并按透视梯形收敛远端高度，绝不探出远端卡角；
  * - 底部在分页容器边界内通过宽幅平滑窗完全归零，彻底消除页码指示点上方的水平硬裁切线。
  */
-private const val CARD_DROP_SHADOW_AGSL = """
+internal const val CARD_DROP_SHADOW_AGSL = """
 uniform float2 uQuadSize;
 uniform float2 uCardCenter;
 uniform float2 uCardHalfSize;
@@ -298,11 +298,11 @@ half4 main(float2 fragCoord) {
     float yTop1 = -H + min(10.0 * dpPx, H * 0.25);
     float yBot1 = H + min(elevPx * 0.24, 3.8 * dpPx) + shiftY * 0.4;
     float2 c1 = float2(uCardCenter.x + shiftX * 0.45, uCardCenter.y + 0.5 * (yTop1 + yBot1));
-    float2 half1 = float2(W * 0.96, max(0.5 * (yBot1 - yTop1), 2.0));
+    float2 ext1 = float2(W * 0.96, max(0.5 * (yBot1 - yTop1), 2.0));
     float sContact = softRoundShadow(
         fragCoord,
         c1,
-        half1,
+        ext1,
         cornerR,
         max(2.8 * dpPx, elevPx * 0.20) * (0.88 + 0.12 * liftFactor)
     );
@@ -311,11 +311,11 @@ half4 main(float2 fragCoord) {
     float yTop2 = -H + min(22.0 * dpPx, H * 0.45);
     float yBot2 = H + min(elevPx * 0.68, 11.2 * dpPx) + shiftY * 0.8;
     float2 c2 = float2(uCardCenter.x + shiftX, uCardCenter.y + 0.5 * (yTop2 + yBot2));
-    float2 half2 = float2(W * 0.915, max(0.5 * (yBot2 - yTop2), 2.0));
+    float2 ext2 = float2(W * 0.915, max(0.5 * (yBot2 - yTop2), 2.0));
     float sKey = softRoundShadow(
         fragCoord,
         c2,
-        half2,
+        ext2,
         cornerR,
         max(5.6 * dpPx, min(elevPx * 0.54, 9.4 * dpPx)) * liftFactor
     );
@@ -324,11 +324,11 @@ half4 main(float2 fragCoord) {
     float yTop3 = -H + min(34.0 * dpPx, H * 0.60);
     float yBot3 = H + min(elevPx * 0.95, 15.6 * dpPx) + shiftY;
     float2 c3 = float2(uCardCenter.x + shiftX * 1.3, uCardCenter.y + 0.5 * (yTop3 + yBot3));
-    float2 half3 = float2(W * 0.875, max(0.5 * (yBot3 - yTop3), 2.0));
+    float2 ext3 = float2(W * 0.875, max(0.5 * (yBot3 - yTop3), 2.0));
     float sAmbient = softRoundShadow(
         fragCoord,
         c3,
-        half3,
+        ext3,
         cornerR,
         max(9.2 * dpPx, min(elevPx * 0.84, 14.6 * dpPx)) * liftFactor
     );
@@ -389,21 +389,24 @@ fun StudioSpotlightBackground(
     val isPreview = LocalInspectionMode.current
     val useAgsl = !isPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
+    val agslShader = remember(useAgsl) {
+        if (useAgsl) runCatching { RuntimeShader(STUDIO_SPOTLIGHT_AGSL) }.getOrNull() else null
+    }
+
     Box(modifier = modifier) {
-        if (useAgsl) {
-            val shader = remember { RuntimeShader(STUDIO_SPOTLIGHT_AGSL) }
-            val shaderBrush = remember(shader) { ShaderBrush(shader) }
+        if (agslShader != null) {
+            val shaderBrush = remember(agslShader) { ShaderBrush(agslShader) }
             Canvas(modifier = Modifier.matchParentSize()) {
-                shader.setFloatUniform("uSize", size.width.coerceAtLeast(1f), size.height.coerceAtLeast(1f))
-                shader.setFloatUniform("uLightOffset", tiltX.coerceIn(-1f, 1f), tiltY.coerceIn(-1f, 1f))
-                shader.setFloatUniform(
+                agslShader.setFloatUniform("uSize", size.width.coerceAtLeast(1f), size.height.coerceAtLeast(1f))
+                agslShader.setFloatUniform("uLightOffset", tiltX.coerceIn(-1f, 1f), tiltY.coerceIn(-1f, 1f))
+                agslShader.setFloatUniform(
                     "uAccent",
                     accentColor.red,
                     accentColor.green,
                     accentColor.blue,
                     accentColor.alpha
                 )
-                shader.setFloatUniform("uGrainAmount", grainAmount)
+                agslShader.setFloatUniform("uGrainAmount", grainAmount)
                 drawRect(brush = shaderBrush)
             }
         } else {
@@ -444,9 +447,11 @@ internal fun CardPhysicalLightOverlay(
 ) {
     val isPreview = LocalInspectionMode.current
     val useAgsl = !isPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val shader = remember(useAgsl) {
+        if (useAgsl) runCatching { RuntimeShader(CARD_PHYSICAL_LIGHT_AGSL) }.getOrNull() else null
+    }
 
-    if (useAgsl) {
-        val shader = remember { RuntimeShader(CARD_PHYSICAL_LIGHT_AGSL) }
+    if (shader != null) {
         val shaderBrush = remember(shader) { ShaderBrush(shader) }
         Box(
             modifier = modifier.drawBehind {
@@ -531,9 +536,11 @@ internal fun Modifier.cardPhysicalDropShadow(
     val useAgsl = !isPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
     val bgColor = MaterialTheme.colorScheme.background
     val isDarkSurface = (0.2126f * bgColor.red + 0.7152f * bgColor.green + 0.0722f * bgColor.blue) < 0.26f
+    val shadowShader = remember(useAgsl) {
+        if (useAgsl) runCatching { RuntimeShader(CARD_DROP_SHADOW_AGSL) }.getOrNull() else null
+    }
 
-    if (useAgsl) {
-        val shadowShader = remember { RuntimeShader(CARD_DROP_SHADOW_AGSL) }
+    if (shadowShader != null) {
         val shadowBrush = remember(shadowShader) { ShaderBrush(shadowShader) }
         return this.drawBehind {
             val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1.15f) ?: 1f
