@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -51,6 +52,7 @@ import com.personal.cardvault.R
 import com.personal.cardvault.ui.components.CardVaultBottomBar
 import com.personal.cardvault.ui.components.CardVaultIcons
 import com.personal.cardvault.ui.components.NavTab
+import com.personal.cardvault.ui.components.ReleaseNotesMarkdownText
 import com.personal.cardvault.ui.theme.AppThemePreset
 import com.personal.cardvault.ui.theme.CardVaultTheme
 import com.personal.cardvault.ui.theme.ThemeDarkMode
@@ -761,8 +763,10 @@ fun SettingsScreen(
                             title = { Text(dialogTitle) },
                             text = {
                                 Column(
-                                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    modifier = Modifier
+                                        .heightIn(max = 400.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     val channelTag = if (state.info.isPreRelease) "测试版通道 (Pre-release) · " else ""
                                     val sizeMb = state.info.fileSizeBytes?.takeIf { it > 0L }?.let { bytes ->
@@ -781,9 +785,11 @@ fun SettingsScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    Text(
-                                        text = state.info.releaseNotes.ifBlank { "包含性能与稳定性优化。" },
-                                        style = MaterialTheme.typography.bodyMedium
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                                    )
+                                    ReleaseNotesMarkdownText(
+                                        markdown = state.info.releaseNotes.ifBlank { "包含性能与稳定性优化。" }
                                     )
                                 }
                             },
