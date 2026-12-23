@@ -89,6 +89,11 @@ class AppSettings(context: Context) {
         get() = preferences.getString(KEY_CUSTOM_UPDATE_MIRROR_URL, "") ?: ""
         set(value) = preferences.edit().putString(KEY_CUSTOM_UPDATE_MIRROR_URL, value.trim()).apply()
 
+    /** Whether in-app update checks also include GitHub Pre-release (beta / rc) versions. */
+    var includePreReleaseUpdates: Boolean
+        get() = preferences.getBoolean(KEY_INCLUDE_PRE_RELEASE_UPDATES, false)
+        set(value) = preferences.edit().putBoolean(KEY_INCLUDE_PRE_RELEASE_UPDATES, value).apply()
+
     private companion object {
         const val PREFERENCES_NAME = "cardvault_settings"
         const val KEY_EARLY_REMINDER_ENABLED = "early_reminder_enabled"
@@ -105,5 +110,6 @@ class AppSettings(context: Context) {
         const val KEY_VAULT_CARD_COVERS_JSON = "vault_card_covers_json"
         const val KEY_UPDATE_MIRROR_CHANNEL = "update_mirror_channel"
         const val KEY_CUSTOM_UPDATE_MIRROR_URL = "custom_update_mirror_url"
+        const val KEY_INCLUDE_PRE_RELEASE_UPDATES = "include_pre_release_updates"
     }
 }

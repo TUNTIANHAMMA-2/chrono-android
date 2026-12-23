@@ -173,6 +173,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var appUpdateManager: AppUpdateManager
     private var updateMirrorChannel by mutableStateOf(UpdateMirrorChannel.AUTO)
     private var customUpdateMirrorUrl by mutableStateOf("")
+    private var includePreReleaseUpdates by mutableStateOf(false)
     private var updateUiState by mutableStateOf<AppUpdateUiState>(AppUpdateUiState.Idle)
     private var showUpdateDialog by mutableStateOf(false)
     private var updateJob: Job? = null
@@ -265,6 +266,7 @@ class MainActivity : FragmentActivity() {
         cardFaceServerUrl = appSettings.cardFaceServerUrl
         updateMirrorChannel = UpdateMirrorChannel.fromNameOrDefault(appSettings.updateMirrorChannel)
         customUpdateMirrorUrl = appSettings.customUpdateMirrorUrl
+        includePreReleaseUpdates = appSettings.includePreReleaseUpdates
         appUpdateManager = AppUpdateManager(applicationContext)
         vaultLayoutMode = runCatching {
             VaultCardLayoutMode.valueOf(appSettings.vaultLayoutMode)
@@ -976,6 +978,7 @@ class MainActivity : FragmentActivity() {
                             showUpdateDialog = showUpdateDialog,
                             updateMirrorChannel = updateMirrorChannel,
                             customUpdateMirrorUrl = customUpdateMirrorUrl,
+                            includePreReleaseUpdates = includePreReleaseUpdates,
                             onEarlyReminderChange = { enabled ->
                                 appSettings.earlyReminderEnabled = enabled
                                 earlyReminderEnabled = enabled
@@ -1018,6 +1021,15 @@ class MainActivity : FragmentActivity() {
                                 customUpdateMirrorUrl = customUrl
                                 appSettings.updateMirrorChannel = channel.name
                                 appSettings.customUpdateMirrorUrl = customUrl
+                            },
+                            onIncludePreReleaseUpdatesChange = { enabled ->
+                                includePreReleaseUpdates = enabled
+                                appSettings.includePreReleaseUpdates = enabled
+                                if (updateUiState is AppUpdateUiState.UpToDate ||
+                                    updateUiState is AppUpdateUiState.Error
+                                ) {
+                                    updateUiState = AppUpdateUiState.Idle
+                                }
                             },
                             onRequestNotificationPermission = ::openNotificationSettings,
                             onOpenAppInfo = ::openAppInfo,
@@ -1683,6 +1695,7 @@ class MainActivity : FragmentActivity() {
                 val result = appUpdateManager.checkForUpdate(
                     channel = updateMirrorChannel,
                     customMirrorPrefix = customUpdateMirrorUrl,
+                    includePreReleases = includePreReleaseUpdates,
                 )
             ) {
                 is AppUpdateCheckResult.Available -> {

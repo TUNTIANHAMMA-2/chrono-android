@@ -115,19 +115,26 @@ class AppUpdateManager(
     suspend fun checkForUpdate(
         channel: UpdateMirrorChannel,
         customMirrorPrefix: String = "",
+        includePreReleases: Boolean = false,
     ): AppUpdateCheckResult = withContext(Dispatchers.IO) {
         val localVersionName = currentVersionName()
         val localVersionCode = currentVersionCode()
 
-        // 1. 若选择直连，优先 GitHub API（必要时回退 GitHub Releases HTML）；
-        //    若选择国内镜像，并发请求国内镜像静态清单与 GitHub API，谁先给出有效结果即采纳；
-        //    实际安装包下载仍按用户选定的国内镜像渠道优先路由。
-        val outcome: FetchReleaseOutcome = if (channel == UpdateMirrorChannel.DIRECT) {
+        // 1. 开启「接收测试版更新」时，查询含 Pre-release 在内的近期发布列表并选取最高语义版本；
+        //    关闭时（默认稳定通道），优先并发探测国内镜像静态清单与 GitHub /releases/latest。
+        val outcome: FetchReleaseOutcome = if (includePreReleases) {
+            val apiOutcome = fetchLatestIncludingPreReleasesFromGitHubApi()
+            if (apiOutcome.release != null || apiOutcome.noReleasePublished) {
+                apiOutcome
+            } else {
+                fetchLatestFromMirroredHtml(channel, customMirrorPrefix, includePreReleases = true)
+            }
+        } else if (channel == UpdateMirrorChannel.DIRECT) {
             val apiOutcome = fetchLatestFromGitHubApi()
             if (apiOutcome.release != null || apiOutcome.noReleasePublished) {
                 apiOutcome
             } else {
-                fetchLatestFromMirroredHtml(channel, customMirrorPrefix)
+                fetchLatestFromMirroredHtml(channel, customMirrorPrefix, includePreReleases = false)
             }
         } else {
             fetchReleaseConcurrently(channel, customMirrorPrefix)
@@ -248,30 +255,11 @@ class AppUpdateManager(
             }
         }
         chosen.takeIf { it.release != null || it.noReleasePublished }
-            ?: fetchLatestFromMirroredHtml(channel, customMirrorPrefix)
+            ?: fetchLatestFromMirroredHtml(channel, customMirrorPrefix, includePreReleases = false)
     }
 
-    private fun fetchLatestFromGitHubApi(): FetchReleaseOutcome {
-        val latestUrl = "https://api.github.com/repos/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases/latest"
-        val response = httpGetText(latestUrl, accept = "application/vnd.github+json", connectTimeoutMs = 3_500, readTimeoutMs = 5_000)
-        if (response.code == 404) {
-            // 仓库存在但尚未发布任何 Release
-            val listResp = httpGetText(
-                "https://api.github.com/repos/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases?per_page=1",
-                accept = "application/vnd.github+json",
-                connectTimeoutMs = 3_500,
-                readTimeoutMs = 5_000,
-            )
-            if (listResp.code in 200..299 && listResp.body?.trim() == "[]") {
-                return FetchReleaseOutcome(noReleasePublished = true)
-            }
-            return FetchReleaseOutcome()
-        }
-        val body = response.body ?: return FetchReleaseOutcome()
-        val dto = runCatching { json.decodeFromString<GitHubReleaseDto>(body) }.getOrNull()
-            ?: return FetchReleaseOutcome()
-        if (dto.draft) return FetchReleaseOutcome()
-
+    private fun toReleaseInfoOrNull(dto: GitHubReleaseDto): AppUpdateReleaseInfo? {
+        if (dto.draft) return null
         val candidates = dto.assets.map {
             ReleaseAssetCandidate(
                 name = it.name,
@@ -280,21 +268,70 @@ class AppUpdateManager(
                 digest = it.digest,
             )
         }
-        val picked = selectBestApkAsset(candidates, context.packageName) ?: return FetchReleaseOutcome()
+        val picked = selectBestApkAsset(candidates, context.packageName) ?: return null
         val expectedSha = extractSha256Hex(picked.digest)
             ?: extractSha256Hex(dto.body)
             ?: fetchCompanionSha256(dto.assets, picked.name)
+        val rawVer = dto.tagName.ifBlank { dto.name }.removePrefix("v").removePrefix("V")
 
-        return FetchReleaseOutcome(
-            release = AppUpdateReleaseInfo(
-                versionName = dto.tagName.ifBlank { dto.name }.removePrefix("v").removePrefix("V"),
-                tagName = dto.tagName.ifBlank { dto.name },
-                releaseNotes = dto.body.trim(),
-                apkUrl = picked.downloadUrl,
-                expectedSha256 = expectedSha,
-                fileSizeBytes = picked.sizeBytes,
-            ),
+        return AppUpdateReleaseInfo(
+            versionName = rawVer,
+            tagName = dto.tagName.ifBlank { dto.name },
+            releaseNotes = dto.body.trim(),
+            apkUrl = picked.downloadUrl,
+            expectedSha256 = expectedSha,
+            fileSizeBytes = picked.sizeBytes,
+            isPreRelease = dto.prerelease || parseSemanticVersion(rawVer)?.isPreRelease == true,
         )
+    }
+
+    private fun fetchLatestIncludingPreReleasesFromGitHubApi(): FetchReleaseOutcome {
+        val listUrl = "https://api.github.com/repos/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases?per_page=10"
+        val response = httpGetText(listUrl, accept = "application/vnd.github+json", connectTimeoutMs = 3_500, readTimeoutMs = 5_000)
+        if (response.code == 404) return FetchReleaseOutcome()
+        val body = response.body ?: return FetchReleaseOutcome()
+        if (body.trim() == "[]") return FetchReleaseOutcome(noReleasePublished = true)
+        val dtos = runCatching { json.decodeFromString<List<GitHubReleaseDto>>(body) }.getOrNull()
+            ?: return FetchReleaseOutcome()
+        val nonDraft = dtos.filter { !it.draft }
+        if (nonDraft.isEmpty()) return FetchReleaseOutcome(noReleasePublished = true)
+
+        val bestDto = nonDraft
+            .filter { dto ->
+                val candidates = dto.assets.map { ReleaseAssetCandidate(it.name, it.browserDownloadUrl) }
+                selectBestApkAsset(candidates, context.packageName) != null
+            }
+            .maxWithOrNull { a, b ->
+                val verA = a.tagName.ifBlank { a.name }
+                val verB = b.tagName.ifBlank { b.name }
+                compareSemanticVersions(verA, verB) ?: 0
+            } ?: return FetchReleaseOutcome()
+
+        val info = toReleaseInfoOrNull(bestDto) ?: return FetchReleaseOutcome()
+        return FetchReleaseOutcome(release = info)
+    }
+
+    private fun fetchLatestFromGitHubApi(): FetchReleaseOutcome {
+        val latestUrl = "https://api.github.com/repos/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases/latest"
+        val response = httpGetText(latestUrl, accept = "application/vnd.github+json", connectTimeoutMs = 3_500, readTimeoutMs = 5_000)
+        if (response.code == 404) {
+            // 仓库存在但尚未发布任何 Release（或仅有 Pre-release）
+            val listResp = httpGetText(
+                "https://api.github.com/repos/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases?per_page=1",
+                accept = "application/vnd.github+json",
+                connectTimeoutMs = 3_500,
+                readTimeoutMs = 5_000,
+            )
+            if (listResp.code in 200..299) {
+                return FetchReleaseOutcome(noReleasePublished = true)
+            }
+            return FetchReleaseOutcome()
+        }
+        val body = response.body ?: return FetchReleaseOutcome()
+        val dto = runCatching { json.decodeFromString<GitHubReleaseDto>(body) }.getOrNull()
+            ?: return FetchReleaseOutcome()
+        val info = toReleaseInfoOrNull(dto) ?: return FetchReleaseOutcome()
+        return FetchReleaseOutcome(release = info)
     }
 
     private fun fetchFromMirrorManifest(
@@ -332,8 +369,10 @@ class AppUpdateManager(
     private fun fetchLatestFromMirroredHtml(
         channel: UpdateMirrorChannel,
         customMirrorPrefix: String,
+        includePreReleases: Boolean = false,
     ): FetchReleaseOutcome {
-        val latestPageUrl = "https://github.com/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases/latest"
+        val pagePath = if (includePreReleases) "releases" else "releases/latest"
+        val latestPageUrl = "https://github.com/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/$pagePath"
         // 常规文件代理不保证透传 GitHub HTML 网页，因此仅尝试用户自定义反代前缀与 GitHub 直连页
         val urls = buildList {
             if (channel == UpdateMirrorChannel.CUSTOM && customMirrorPrefix.isNotBlank()) {
@@ -341,14 +380,19 @@ class AppUpdateManager(
             }
             add(latestPageUrl)
         }.distinct()
+        val tagRegex = Regex("""/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases/tag/([^"/?#<>\s]+)""")
         for (url in urls) {
             val resp = httpGetText(url, connectTimeoutMs = 3_500, readTimeoutMs = 5_000)
             val html = resp.body ?: continue
-            val tagMatch = Regex("""/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases/tag/([^"/?#<>\s]+)""")
-                .find(resp.finalUrl.orEmpty())
-                ?: Regex("""/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases/tag/([^"/?#<>\s]+)""")
-                    .find(html)
-            if (tagMatch == null) {
+            val tag: String? = if (includePreReleases) {
+                tagRegex.findAll(html)
+                    .map { it.groupValues[1] }
+                    .distinct()
+                    .maxWithOrNull { a, b -> compareSemanticVersions(a, b) ?: 0 }
+            } else {
+                (tagRegex.find(resp.finalUrl.orEmpty()) ?: tagRegex.find(html))?.groupValues?.get(1)
+            }
+            if (tag == null) {
                 if (html.contains("There aren’t any releases here") ||
                     html.contains("There aren't any releases here")
                 ) {
@@ -356,7 +400,6 @@ class AppUpdateManager(
                 }
                 continue
             }
-            val tag = tagMatch.groupValues[1]
             val expandedUrl = applyMirrorPrefix(
                 "https://github.com/$UPDATE_GITHUB_OWNER/$UPDATE_GITHUB_REPO/releases/expanded_assets/$tag",
                 url.substringBefore("https://github.com/", missingDelimiterValue = ""),
@@ -380,13 +423,15 @@ class AppUpdateManager(
                     it.name.equals("sha256sums.txt", ignoreCase = true)
             }
             val expectedSha = shaAsset?.let { fetchShaFromUrl(it.downloadUrl, channel, customMirrorPrefix) }
+            val cleanVer = tag.removePrefix("v").removePrefix("V")
             return FetchReleaseOutcome(
                 release = AppUpdateReleaseInfo(
-                    versionName = tag.removePrefix("v").removePrefix("V"),
+                    versionName = cleanVer,
                     tagName = tag,
                     releaseNotes = "",
                     apkUrl = picked.downloadUrl,
                     expectedSha256 = expectedSha,
+                    isPreRelease = parseSemanticVersion(cleanVer)?.isPreRelease == true,
                 ),
             )
         }

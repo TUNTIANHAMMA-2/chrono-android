@@ -40,6 +40,12 @@ class AppUpdateModelsTest {
         assertFalse(isRemoteReleaseNewer("v1.0.0", "1.0"))
         assertFalse(isRemoteReleaseNewer("v1.0.0-beta.1", "1.0.0"))
         assertTrue(isRemoteReleaseNewer("v1.0.0", "1.0.0-beta.1"))
+        assertTrue(isRemoteReleaseNewer("v1.1.4-beta.1", "1.1.3"))
+        assertTrue(isRemoteReleaseNewer("v1.1.4-beta.2", "1.1.4-beta.1"))
+        assertTrue(isRemoteReleaseNewer("v1.1.4-beta.10", "1.1.4-beta.2"))
+        assertTrue(isRemoteReleaseNewer("v1.1.4-rc.1", "1.1.4-beta.10"))
+        assertFalse(isRemoteReleaseNewer("v1.1.4-beta.1", "1.1.4-beta.2"))
+        assertFalse(isRemoteReleaseNewer("v1.1.4-beta.2", "1.1.4-beta.2"))
         assertTrue(
             isRemoteReleaseNewer(
                 remoteVersionName = "1.0",

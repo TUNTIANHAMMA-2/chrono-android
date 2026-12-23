@@ -28,8 +28,8 @@ android {
         applicationId = "com.personal.cardvault"
         minSdk = 33
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.1.4-beta.1"
+        versionCode = 7
+        versionName = "1.1.4-beta.2"
     }
 
     signingConfigs {

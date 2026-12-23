@@ -88,6 +88,7 @@ fun SettingsScreen(
     showUpdateDialog: Boolean = false,
     updateMirrorChannel: UpdateMirrorChannel = UpdateMirrorChannel.AUTO,
     customUpdateMirrorUrl: String = "",
+    includePreReleaseUpdates: Boolean = false,
     selectedTab: NavTab = NavTab.SETTINGS,
     onEarlyReminderChange: (Boolean) -> Unit = {},
     onHideNameOnLockScreenChange: (Boolean) -> Unit = {},
@@ -103,6 +104,7 @@ fun SettingsScreen(
     onDismissUpdateDialog: () -> Unit = {},
     onCancelUpdateDownload: () -> Unit = {},
     onUpdateMirrorChannelChange: ((UpdateMirrorChannel, String) -> Unit)? = null,
+    onIncludePreReleaseUpdatesChange: ((Boolean) -> Unit)? = null,
     onRequestNotificationPermission: () -> Unit = {},
     onOpenAppInfo: () -> Unit = {},
     onExportBackupClick: () -> Unit = {},
@@ -533,10 +535,17 @@ fun SettingsScreen(
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
                         val updateSubtitle = when (updateUiState) {
-                            AppUpdateUiState.Idle -> "GitHub 与国内镜像源"
+                            AppUpdateUiState.Idle -> if (includePreReleaseUpdates) {
+                                "已包含测试版通道 · GitHub 与国内镜像源"
+                            } else {
+                                "稳定版通道 · GitHub 与国内镜像源"
+                            }
                             AppUpdateUiState.Checking -> "正在检查更新..."
                             is AppUpdateUiState.UpToDate -> "当前已是最新版本"
-                            is AppUpdateUiState.Available -> "发现新版本 v${updateUiState.info.versionName}"
+                            is AppUpdateUiState.Available -> {
+                                val prefix = if (updateUiState.info.isPreRelease) "发现新测试版" else "发现新版本"
+                                "$prefix v${updateUiState.info.versionName}"
+                            }
                             is AppUpdateUiState.Downloading -> {
                                 val pctText = updateUiState.progressPercent?.let { " $it%" } ?: ""
                                 "正在下载更新$pctText"
@@ -586,6 +595,37 @@ fun SettingsScreen(
                                     contentDescription = null,
                                     modifier = Modifier.size(20.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (onIncludePreReleaseUpdatesChange != null) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Switch) {
+                                        onIncludePreReleaseUpdatesChange(!includePreReleaseUpdates)
+                                    },
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text(
+                                        text = "接收测试版更新",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = "开启后检查更新时包含 GitHub Pre-release 先行测试版本",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = includePreReleaseUpdates,
+                                    onCheckedChange = onIncludePreReleaseUpdatesChange
                                 )
                             }
                         }
@@ -711,26 +751,32 @@ fun SettingsScreen(
             if (showUpdateDialog) {
                 when (val state = updateUiState) {
                     is AppUpdateUiState.Available -> {
+                        val dialogTitle = if (state.info.isPreRelease) {
+                            "发现新测试版 v${state.info.versionName}"
+                        } else {
+                            "发现新版本 v${state.info.versionName}"
+                        }
                         AlertDialog(
                             onDismissRequest = onDismissUpdateDialog,
-                            title = { Text("发现新版本 v${state.info.versionName}") },
+                            title = { Text(dialogTitle) },
                             text = {
                                 Column(
                                     modifier = Modifier.verticalScroll(rememberScrollState()),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    val channelTag = if (state.info.isPreRelease) "测试版通道 (Pre-release) · " else ""
                                     val sizeMb = state.info.fileSizeBytes?.takeIf { it > 0L }?.let { bytes ->
                                         String.format("%.2f MB", bytes / (1024f * 1024f))
                                     }
                                     if (sizeMb != null) {
                                         Text(
-                                            text = "安装包大小：$sizeMb · 更新将完整保留现有数据",
+                                            text = "${channelTag}安装包大小：$sizeMb · 更新将完整保留现有数据",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     } else {
                                         Text(
-                                            text = "更新将完整保留现有事项与卡包数据",
+                                            text = "${channelTag}更新将完整保留现有事项与卡包数据",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )

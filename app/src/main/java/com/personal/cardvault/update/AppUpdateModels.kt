@@ -65,6 +65,7 @@ data class AppUpdateReleaseInfo(
     val apkUrl: String,
     val expectedSha256: String? = null,
     val fileSizeBytes: Long? = null,
+    val isPreRelease: Boolean = false,
 )
 
 sealed interface AppUpdateCheckResult {
@@ -147,8 +148,11 @@ internal fun resolveDownloadCandidateUrls(
 
 internal data class ParsedSemanticVersion(
     val numbers: List<Int>,
-    val isPreRelease: Boolean,
-)
+    val preReleaseTokens: List<String>,
+) {
+    val isPreRelease: Boolean
+        get() = preReleaseTokens.isNotEmpty()
+}
 
 internal fun parseSemanticVersion(raw: String): ParsedSemanticVersion? {
     val cleaned = raw.trim()
@@ -159,12 +163,20 @@ internal fun parseSemanticVersion(raw: String): ParsedSemanticVersion? {
     if (cleaned.isEmpty()) return null
     val dashIdx = cleaned.indexOf('-')
     val core = if (dashIdx >= 0) cleaned.substring(0, dashIdx) else cleaned
-    val isPre = dashIdx >= 0
+    val preTokens = if (dashIdx >= 0) {
+        cleaned.substring(dashIdx + 1)
+            .split('.', '-')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .ifEmpty { listOf("pre") }
+    } else {
+        emptyList()
+    }
     val parts = core.split('.').mapNotNull { segment ->
         segment.takeWhile { it.isDigit() }.toIntOrNull()
     }
     if (parts.isEmpty()) return null
-    return ParsedSemanticVersion(numbers = parts, isPreRelease = isPre)
+    return ParsedSemanticVersion(numbers = parts, preReleaseTokens = preTokens)
 }
 
 internal fun compareSemanticVersions(remoteRaw: String, localRaw: String): Int? {
@@ -177,10 +189,29 @@ internal fun compareSemanticVersions(remoteRaw: String, localRaw: String): Int? 
         if (r != l) return r.compareTo(l)
     }
     return when {
+        !remote.isPreRelease && !local.isPreRelease -> 0
         !remote.isPreRelease && local.isPreRelease -> 1
         remote.isPreRelease && !local.isPreRelease -> -1
-        else -> 0
+        else -> comparePreReleaseTokens(remote.preReleaseTokens, local.preReleaseTokens)
     }
+}
+
+private fun comparePreReleaseTokens(remoteTokens: List<String>, localTokens: List<String>): Int {
+    val minLen = minOf(remoteTokens.size, localTokens.size)
+    for (i in 0 until minLen) {
+        val r = remoteTokens[i]
+        val l = localTokens[i]
+        val rNum = r.toLongOrNull()
+        val lNum = l.toLongOrNull()
+        val cmp = when {
+            rNum != null && lNum != null -> rNum.compareTo(lNum)
+            rNum != null && lNum == null -> -1
+            rNum == null && lNum != null -> 1
+            else -> r.lowercase().compareTo(l.lowercase())
+        }
+        if (cmp != 0) return cmp
+    }
+    return remoteTokens.size.compareTo(localTokens.size)
 }
 
 internal fun isRemoteReleaseNewer(
