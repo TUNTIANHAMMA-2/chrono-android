@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.personal.cardvault.R
 import com.personal.cardvault.ui.components.CardFacePreset
 import com.personal.cardvault.ui.components.CardFlipAxis
@@ -125,7 +126,8 @@ fun CardDetailScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp),
+                    .zIndex(10f)
+                    .padding(top = 8.dp, bottom = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 FlippableCardFace(
@@ -140,7 +142,7 @@ fun CardDetailScreen(
                     isNumberRevealed = !isNumberMasked,
                     expiryDisplay = expiryDisplay,
                     cvvDisplay = if (isCvvMasked) "•••" else cvv,
-                    elevation = 20.dp,
+                    elevation = 17.dp,
                     flipAxis = CardFlipAxis.HORIZONTAL,
                     dragToFlip = true,
                     tapToFlip = true,

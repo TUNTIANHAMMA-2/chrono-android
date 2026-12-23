@@ -943,19 +943,21 @@ private fun VaultCarouselContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = 8.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(top = 4.dp, bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         // 无限循环 3D 弧形横滑展廊：
-        // - 给每页留足充足柔和半影与 3D 透视缓冲，配合解析式边缘归零窗彻底消除阴影硬裁切
-        // - ±25° 内水平滑动由 HorizontalPager 切卡并联动卡片扫光；其余角度滑动触发 360° 阻尼翻转
+        // - 提升 zIndex 使 3D 倾斜翻转中的卡片始终悬浮于下方指示点与信息面板之上，绝不被下层 UI 遮挡；
+        // - 将上下 22dp/30dp 透视与半影空间收归 HorizontalPager 内部画布，彻底消除页码点上方的水平裁切线。
         HorizontalPager(
             state = pagerState,
             contentPadding = PaddingValues(horizontal = 14.dp),
             pageSpacing = 4.dp,
             beyondViewportPageCount = 1,
             userScrollEnabled = cards.size > 1,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .zIndex(10f)
         ) { page ->
             if (cards.isEmpty()) return@HorizontalPager
             val card = cards[page % cards.size]
@@ -975,7 +977,8 @@ private fun VaultCarouselContent(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 20.dp)
+                    .padding(horizontal = 10.dp)
+                    .padding(top = 22.dp, bottom = 30.dp)
             ) {
                 FlippableCardFace(
                     name = card.name,
@@ -990,7 +993,7 @@ private fun VaultCarouselContent(
                     expiryDisplay = cardExpiry,
                     cvvDisplay = backCvv,
                     dimAmount = 0f,
-                    elevation = 18.dp,
+                    elevation = 16.dp,
                     dimAmountProvider = {
                         val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
                             .absoluteValue.coerceIn(0f, 1f)
@@ -1005,6 +1008,10 @@ private fun VaultCarouselContent(
                         val signedOffset = (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
                         (-signedOffset * 0.72f).coerceIn(-0.95f, 0.95f)
                     },
+                    externalYawDegProvider = {
+                        val signedOffset = (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                        (signedOffset * 22f).coerceIn(-26f, 26f)
+                    },
                     flipAxis = CardFlipAxis.HORIZONTAL,
                     flipEnabled = page == pagerState.currentPage,
                     allowHorizontalSwitch = true,
@@ -1012,15 +1019,13 @@ private fun VaultCarouselContent(
                     tapToFlip = true,
                     enablePeekHint = enableMotionEffects && page == pagerState.currentPage,
                     peekKey = pagerState.currentPage,
-                    // 完整启用陀螺仪/重力实时 3D 视差倾斜、影棚软箱高光、倒角追光与三层莫奈投影
+                    // 完整启用陀螺仪/重力实时 3D 视差倾斜、影棚软箱高光、倒角追光与三层柔和底影
                     enableGyroTilt = enableMotionEffects && page == pagerState.currentPage,
                     modifier = Modifier
                         .graphicsLayer {
                             val signedOffset = (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
                             val pageOffset = signedOffset.absoluteValue.coerceIn(0f, 1f)
                             val scale = lerp(0.88f, 1f, 1f - pageOffset)
-                            cameraDistance = 16f * density
-                            rotationY = (signedOffset * 24f).coerceIn(-28f, 28f)
                             scaleX = scale
                             scaleY = scale
                         }
@@ -1028,9 +1033,11 @@ private fun VaultCarouselContent(
             }
         }
 
-        // 页码指示器
+        // 页码指示器（紧随 Pager 充足底留白之后，整体视觉间距保持紧凑）
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1231,7 +1238,9 @@ private fun VaultGoogleWalletContent(
                     contentPadding = PaddingValues(horizontal = 24.dp),
                     pageSpacing = 12.dp,
                     userScrollEnabled = cards.size > 1,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .zIndex(10f)
                 ) { page ->
                     val card = cards[page]
                     val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
@@ -1242,7 +1251,7 @@ private fun VaultGoogleWalletContent(
                         ""
                     }
 
-                    Box(modifier = Modifier.padding(vertical = 12.dp)) {
+                    Box(modifier = Modifier.padding(top = 18.dp, bottom = 28.dp)) {
                         FlippableCardFace(
                             name = card.name,
                             issuer = card.issuer,

@@ -58,6 +58,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.personal.cardvault.R
 import com.personal.cardvault.ui.components.CardFacePreset
 import com.personal.cardvault.ui.components.CardFlipAxis
@@ -200,7 +201,9 @@ fun CardEditScreen(
         ) {
             // 1. 实时可翻转卡面预览 + 原生 Material 3 Tonal「更换卡面」按钮
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .zIndex(10f),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -219,7 +222,9 @@ fun CardEditScreen(
                     flipAxis = CardFlipAxis.HORIZONTAL,
                     enableGyroTilt = true,
                     elevation = 15.dp,
-                    modifier = Modifier.padding(vertical = 6.dp),
+                    modifier = Modifier
+                        .zIndex(10f)
+                        .padding(top = 14.dp, bottom = 10.dp),
                 )
 
                 if (hasArtActions) {

@@ -188,7 +188,8 @@ fun FlippableCardFace(
     dimAmountProvider: (() -> Float)? = null,
     elevationScaleProvider: (() -> Float)? = null,
     externalTiltXProvider: (() -> Float)? = null,
-    externalTiltYProvider: (() -> Float)? = null
+    externalTiltYProvider: (() -> Float)? = null,
+    externalYawDegProvider: (() -> Float)? = null
 ) {
     val scope = rememberCoroutineScope()
     val flipAnim = remember(initialFlipped) { Animatable(if (flipped ?: initialFlipped) 180f else 0f) }
@@ -349,15 +350,23 @@ fun FlippableCardFace(
         Modifier
     }
 
-    val showingBack by remember {
-        derivedStateOf { isBackAngle(flipAnim.value + peekAnim.value) }
-    }
-    // 翻转过程自带自然扫光与磨砂高光，配合陀螺仪/重力实时视差角与外部轮播倾角共同驱动卡面物理光影与全息反光；
-    // 通过函数提供器把动画/传感器状态读取延迟到 graphicsLayer 与 Draw 阶段，保持 120Hz 零重组与零堆分配。
+    // 统一计算绕 Y 轴的总偏航角（包含翻转角 + 陀螺仪横滚角 + 轮播切卡角），
+    // 确保正反面切换严格发生在屏幕投影宽度 = 0px 的 90° / 270° 瞬时，彻底杜绝倾斜翻转时的错位早切/晚切。
     fun currentRawAngle(): Float = flipAnim.value + peekAnim.value
-    fun currentFlipGlint(): Float = sin(currentRawAngle() * (PI / 180.0)).toFloat()
+    fun currentGyroYawDeg(): Float = if (enableGyroTilt) gyroTilt.roll * 12f else 0f
+    fun currentExternalYawDeg(): Float = externalYawDegProvider?.invoke() ?: 0f
+    fun currentTotalRotY(): Float = currentRawAngle() + currentGyroYawDeg() + currentExternalYawDeg()
+    fun currentTotalRotX(): Float = if (enableGyroTilt) -gyroTilt.pitch * 9.5f else 0f
+
+    val showingBack by remember(enableGyroTilt, externalYawDegProvider) {
+        derivedStateOf { isBackAngle(currentTotalRotY()) }
+    }
+
+    fun currentFlipGlint(): Float = sin(currentTotalRotY() * (PI / 180.0)).toFloat()
     fun currentExtTiltX(): Float = externalTiltXProvider?.invoke() ?: 0f
     fun currentExtTiltY(): Float = externalTiltYProvider?.invoke() ?: 0f
+    fun currentShadowRoll(): Float = ((if (enableGyroTilt) gyroTilt.roll else 0f) + currentExtTiltX() * 0.4f).coerceIn(-1f, 1f)
+    fun currentShadowPitch(): Float = ((if (enableGyroTilt) gyroTilt.pitch else 0f) + currentExtTiltY() * 0.4f).coerceIn(-1f, 1f)
     fun currentLightX(): Float = (
         (if (enableGyroTilt) gyroTilt.roll else 0f) +
             currentExtTiltX() +
@@ -372,8 +381,6 @@ fun FlippableCardFace(
             abs(currentFlipGlint()) > 0.015f ||
             abs(currentExtTiltX()) > 0.015f ||
             abs(currentExtTiltY()) > 0.015f
-    fun currentTotalRotY(): Float = currentRawAngle() + if (enableGyroTilt) gyroTilt.roll * 14f else 0f
-    fun currentTotalRotX(): Float = if (enableGyroTilt) -gyroTilt.pitch * 11f else 0f
     fun currentEdgeVisibility(): Float = abs(sin(currentTotalRotY() * (PI / 180.0)).toFloat()).coerceIn(0f, 1f)
     fun currentFrostedIntensity(): Float = (0.38f + currentEdgeVisibility() * 0.62f).coerceIn(0f, 1f)
 
@@ -393,183 +400,200 @@ fun FlippableCardFace(
                 tintColor = shadowTintColor,
                 totalRotYProvider = ::currentTotalRotY,
                 totalRotXProvider = ::currentTotalRotX,
-                lightXProvider = ::currentLightX,
-                lightYProvider = ::currentLightY,
+                lightXProvider = ::currentShadowRoll,
+                lightYProvider = ::currentShadowPitch,
                 elevationScaleProvider = elevationScaleProvider
             )
     ) {
-        // 真实 ISO ID-1 比例卡片物理厚度层（3.0dp，8 层亚像素连续切边；常驻挂载通过 alpha 显隐彻底消除倾角临界点重组，drawWithCache 零每帧 Brush 分配）
-        if (flipEnabled || enableGyroTilt) {
-            val layerCount = 8
-            val maxThicknessDp = 3.0.dp
-            val edgeColors = remember(edgePalette) {
-                val avgLuma = (
-                    0.2126f * edgePalette.top.red + 0.7152f * edgePalette.top.green + 0.0722f * edgePalette.top.blue +
-                        0.2126f * edgePalette.bottom.red + 0.7152f * edgePalette.bottom.green + 0.0722f * edgePalette.bottom.blue
-                    ) * 0.5f
-                val isLightCard = avgLuma > 0.45f
-                val edgeTopBase = if (isLightCard) {
-                    Color(
-                        red = (edgePalette.top.red * 0.86f + 0.10f).coerceIn(0f, 1f),
-                        green = (edgePalette.top.green * 0.86f + 0.10f).coerceIn(0f, 1f),
-                        blue = (edgePalette.top.blue * 0.86f + 0.11f).coerceIn(0f, 1f),
-                        alpha = 1f
-                    )
-                } else {
-                    Color(
-                        red = (edgePalette.top.red * 0.75f + 0.14f).coerceIn(0f, 1f),
-                        green = (edgePalette.top.green * 0.75f + 0.14f).coerceIn(0f, 1f),
-                        blue = (edgePalette.top.blue * 0.75f + 0.16f).coerceIn(0f, 1f),
-                        alpha = 1f
-                    )
-                }
-                val edgeBottomBase = if (isLightCard) {
-                    Color(
-                        red = (edgePalette.bottom.red * 0.82f + 0.10f).coerceIn(0f, 1f),
-                        green = (edgePalette.bottom.green * 0.82f + 0.10f).coerceIn(0f, 1f),
-                        blue = (edgePalette.bottom.blue * 0.82f + 0.11f).coerceIn(0f, 1f),
-                        alpha = 1f
-                    )
-                } else {
-                    Color(
-                        red = (edgePalette.bottom.red * 0.68f + 0.10f).coerceIn(0f, 1f),
-                        green = (edgePalette.bottom.green * 0.68f + 0.10f).coerceIn(0f, 1f),
-                        blue = (edgePalette.bottom.blue * 0.68f + 0.12f).coerceIn(0f, 1f),
-                        alpha = 1f
-                    )
-                }
-                val bevelHighlight = Color(
-                    red = (edgeTopBase.red * 0.50f + 0.48f).coerceIn(0f, 1f),
-                    green = (edgeTopBase.green * 0.50f + 0.48f).coerceIn(0f, 1f),
-                    blue = (edgeTopBase.blue * 0.50f + 0.50f).coerceIn(0f, 1f),
-                    alpha = 1f
-                )
-                Quad(isLightCard, edgeTopBase, edgeBottomBase, bevelHighlight)
-            }
-            val isLightCard = edgeColors.first
-            val edgeTopBase = edgeColors.second
-            val edgeBottomBase = edgeColors.third
-            val bevelHighlight = edgeColors.fourth
-
-            for (layer in layerCount downTo 1) {
-                val frac = layer.toFloat() / layerCount.toFloat()
-                val depthShade = if (isLightCard) 1f - frac * 0.11f else 1f - frac * 0.20f
-                val layerScale = 1f - frac * 0.002f
-                val midProfile = (1f - abs(frac - 0.36f) * 2.2f).coerceIn(0f, 1f)
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(STANDARD_CARD_ASPECT_RATIO)
-                        .graphicsLayer {
-                            val totalRotY = currentTotalRotY()
-                            val rotYRad = totalRotY * (PI / 180.0)
-                            val edgeSinY = sin(rotYRad).toFloat()
-                            val edgeVis = abs(edgeSinY).coerceIn(0f, 1f)
-                            if (edgeVis <= 0.025f) {
-                                alpha = 0f
-                            } else {
-                                val edgeCosY = cos(rotYRad).toFloat()
-                                val edgeDir = if (edgeSinY * edgeCosY >= 0f) -1f else 1f
-                                cameraDistance = 16f * density
-                                rotationY = totalRotY
-                                rotationX = currentTotalRotX()
-                                scaleX = layerScale
-                                scaleY = layerScale
-                                translationX = edgeDir * frac * maxThicknessDp.toPx() * edgeVis
-                                alpha = ((edgeVis - 0.025f) / 0.11f).coerceIn(0f, 1f)
-                                shape = StandardCardShape
-                                clip = true
-                            }
-                        }
-                        .drawWithCache {
-                            fun shadeBase(c: Color): Color = Color(
-                                red = (c.red * depthShade).coerceIn(0f, 1f),
-                                green = (c.green * depthShade).coerceIn(0f, 1f),
-                                blue = (c.blue * depthShade).coerceIn(0f, 1f),
-                                alpha = 1f
-                            )
-                            val baseBottom = shadeBase(edgeBottomBase)
-                            val baseEdgeBrush = Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.00f to shadeBase(edgeTopBase),
-                                    0.38f to shadeBase(bevelHighlight),
-                                    0.78f to baseBottom,
-                                    1.00f to baseBottom
-                                )
-                            )
-                            val specBrush = Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.00f to Color.White.copy(alpha = 0.18f),
-                                    0.36f to Color.White.copy(alpha = 0.62f),
-                                    0.72f to Color.Transparent,
-                                    1.00f to Color.Transparent
-                                )
-                            )
-                            onDrawBehind {
-                                val edgeVis = currentEdgeVisibility()
-                                if (edgeVis <= 0.025f) return@onDrawBehind
-                                drawRect(brush = baseEdgeBrush)
-                                val specAlpha = (midProfile * (0.14f + 0.28f * edgeVis)).coerceIn(0f, 0.42f)
-                                if (specAlpha > 0.005f) {
-                                    drawRect(brush = specBrush, alpha = specAlpha)
-                                }
-                            }
-                        }
-                )
-            }
-        }
-
-        // 主卡面层（正面 / 背面，360° 翻转时背面自动做 180° 反镜像矫正）
+        // 第一级正交舞台层：仅承载屏幕空间的俯仰倾角（rotationX）与翻转中段透视避让缩放（5.5% 呼吸内收），
+        // 与第二级纯 Y 轴翻转解耦，彻底消除 Sk3DView 中 rotationX * rotationY 在 90° 产生的对角剪刀差错位！
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
-                    val totalRotY = currentTotalRotY()
-                    cameraDistance = 16f * density
-                    rotationY = if (showingBack) totalRotY + 180f else totalRotY
+                    val edgeVis = currentEdgeVisibility()
+                    val flipClearanceScale = 1f - 0.055f * (edgeVis * edgeVis)
+                    cameraDistance = 26f * density
                     rotationX = currentTotalRotX()
+                    scaleX = flipClearanceScale
+                    scaleY = flipClearanceScale
                 }
         ) {
-            if (!showingBack) {
-                CardFaceSurface(
-                    name = name,
-                    issuer = issuer,
-                    numberPreview = numberPreview,
-                    preset = preset,
-                    artBitmap = artBitmap,
-                    cardNumber = cardNumber,
-                    network = network,
-                    cardType = cardType,
-                    dimAmount = dimAmount,
-                    elevation = 0.dp,
-                    dimAmountProvider = dimAmountProvider,
-                    tiltXProvider = ::currentLightX,
-                    tiltYProvider = ::currentLightY,
-                    dynamicLightingProvider = ::currentDynamicLightingActive,
-                    frostedIntensityProvider = ::currentFrostedIntensity
-                )
-            } else {
-                CardFaceBackSurface(
-                    name = name,
-                    issuer = issuer,
-                    numberPreview = numberPreview,
-                    cardNumber = cardNumber,
-                    network = network,
-                    cardType = cardType,
-                    isNumberRevealed = isNumberRevealed,
-                    expiryDisplay = expiryDisplay,
-                    cvvDisplay = cvvDisplay,
-                    preset = preset,
-                    artBitmap = artBitmap,
-                    dimAmount = dimAmount,
-                    elevation = 0.dp,
-                    dimAmountProvider = dimAmountProvider,
-                    tiltXProvider = { -currentLightX() },
-                    tiltYProvider = ::currentLightY,
-                    dynamicLightingProvider = ::currentDynamicLightingActive,
-                    frostedIntensityProvider = ::currentFrostedIntensity
-                )
+            val maxThicknessDp = 2.8.dp
+            // 真实中平面连续卡片厚度层（z ∈ [-T/2, +T/2]，8 层亚像素切片与主卡面共用完全相同的纯 Y 轴旋转角，绝不反向错位或 90° 跳变）
+            if (flipEnabled || enableGyroTilt || externalYawDegProvider != null) {
+                val layerCount = 8
+                val edgeColors = remember(edgePalette) {
+                    val avgLuma = (
+                        0.2126f * edgePalette.top.red + 0.7152f * edgePalette.top.green + 0.0722f * edgePalette.top.blue +
+                            0.2126f * edgePalette.bottom.red + 0.7152f * edgePalette.bottom.green + 0.0722f * edgePalette.bottom.blue
+                        ) * 0.5f
+                    val isLightCard = avgLuma > 0.45f
+                    val edgeTopBase = if (isLightCard) {
+                        Color(
+                            red = (edgePalette.top.red * 0.86f + 0.10f).coerceIn(0f, 1f),
+                            green = (edgePalette.top.green * 0.86f + 0.10f).coerceIn(0f, 1f),
+                            blue = (edgePalette.top.blue * 0.86f + 0.11f).coerceIn(0f, 1f),
+                            alpha = 1f
+                        )
+                    } else {
+                        Color(
+                            red = (edgePalette.top.red * 0.75f + 0.14f).coerceIn(0f, 1f),
+                            green = (edgePalette.top.green * 0.75f + 0.14f).coerceIn(0f, 1f),
+                            blue = (edgePalette.top.blue * 0.75f + 0.16f).coerceIn(0f, 1f),
+                            alpha = 1f
+                        )
+                    }
+                    val edgeBottomBase = if (isLightCard) {
+                        Color(
+                            red = (edgePalette.bottom.red * 0.82f + 0.10f).coerceIn(0f, 1f),
+                            green = (edgePalette.bottom.green * 0.82f + 0.10f).coerceIn(0f, 1f),
+                            blue = (edgePalette.bottom.blue * 0.82f + 0.11f).coerceIn(0f, 1f),
+                            alpha = 1f
+                        )
+                    } else {
+                        Color(
+                            red = (edgePalette.bottom.red * 0.68f + 0.10f).coerceIn(0f, 1f),
+                            green = (edgePalette.bottom.green * 0.68f + 0.10f).coerceIn(0f, 1f),
+                            blue = (edgePalette.bottom.blue * 0.68f + 0.12f).coerceIn(0f, 1f),
+                            alpha = 1f
+                        )
+                    }
+                    val bevelHighlight = Color(
+                        red = (edgeTopBase.red * 0.50f + 0.48f).coerceIn(0f, 1f),
+                        green = (edgeTopBase.green * 0.50f + 0.48f).coerceIn(0f, 1f),
+                        blue = (edgeTopBase.blue * 0.50f + 0.50f).coerceIn(0f, 1f),
+                        alpha = 1f
+                    )
+                    Quad(isLightCard, edgeTopBase, edgeBottomBase, bevelHighlight)
+                }
+                val isLightCard = edgeColors.first
+                val edgeTopBase = edgeColors.second
+                val edgeBottomBase = edgeColors.third
+                val bevelHighlight = edgeColors.fourth
+
+                for (layer in 0 until layerCount) {
+                    val t = if (layerCount > 1) layer.toFloat() / (layerCount - 1).toFloat() else 0.5f
+                    val zSignedFrac = t - 0.5f // [-0.5f, +0.5f] 围绕卡身中平面对称排布
+                    val centerDist = abs(zSignedFrac) * 2f
+                    val depthShade = if (isLightCard) 1f - centerDist * 0.08f else 1f - centerDist * 0.15f
+                    val midProfile = (1f - centerDist * 0.85f).coerceIn(0f, 1f)
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(STANDARD_CARD_ASPECT_RATIO)
+                            .graphicsLayer {
+                                val yaw = currentTotalRotY()
+                                val yawRad = yaw * (PI / 180.0)
+                                val sinY = sin(yawRad).toFloat()
+                                val edgeVis = abs(sinY).coerceIn(0f, 1f)
+                                if (edgeVis <= 0.02f) {
+                                    alpha = 0f
+                                } else {
+                                    cameraDistance = 26f * density
+                                    rotationY = yaw
+                                    scaleX = 0.999f
+                                    scaleY = 0.999f
+                                    translationX = zSignedFrac * maxThicknessDp.toPx() * sinY
+                                    alpha = ((edgeVis - 0.02f) / 0.10f).coerceIn(0f, 1f)
+                                    shape = StandardCardShape
+                                    clip = true
+                                }
+                            }
+                            .drawWithCache {
+                                fun shadeBase(c: Color): Color = Color(
+                                    red = (c.red * depthShade).coerceIn(0f, 1f),
+                                    green = (c.green * depthShade).coerceIn(0f, 1f),
+                                    blue = (c.blue * depthShade).coerceIn(0f, 1f),
+                                    alpha = 1f
+                                )
+                                val baseBottom = shadeBase(edgeBottomBase)
+                                val baseEdgeBrush = Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.00f to shadeBase(edgeTopBase),
+                                        0.38f to shadeBase(bevelHighlight),
+                                        0.78f to baseBottom,
+                                        1.00f to baseBottom
+                                    )
+                                )
+                                val specBrush = Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.00f to Color.White.copy(alpha = 0.18f),
+                                        0.36f to Color.White.copy(alpha = 0.62f),
+                                        0.72f to Color.Transparent,
+                                        1.00f to Color.Transparent
+                                    )
+                                )
+                                onDrawBehind {
+                                    val edgeVis = currentEdgeVisibility()
+                                    if (edgeVis <= 0.02f) return@onDrawBehind
+                                    drawRect(brush = baseEdgeBrush)
+                                    val specAlpha = (midProfile * (0.14f + 0.28f * edgeVis)).coerceIn(0f, 0.42f)
+                                    if (specAlpha > 0.005f) {
+                                        drawRect(brush = specBrush, alpha = specAlpha)
+                                    }
+                                }
+                            }
+                    )
+                }
+            }
+
+            // 第二级纯 Y 轴主卡面层：正反面共用完全连续的 rotationY = yaw（绝不突变 +180°），
+            // 背面通过自身 2D 局部 scaleX = -1f 预反镜像，使透视梯形与卡身切边在全 360° 严丝合缝！
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        val yaw = currentTotalRotY()
+                        val sinY = sin(yaw * (PI / 180.0)).toFloat()
+                        val faceZSign = if (isBackAngle(yaw)) -0.5f else 0.5f
+                        cameraDistance = 26f * density
+                        rotationY = yaw
+                        translationX = faceZSign * maxThicknessDp.toPx() * sinY
+                    }
+            ) {
+                if (!showingBack) {
+                    CardFaceSurface(
+                        name = name,
+                        issuer = issuer,
+                        numberPreview = numberPreview,
+                        preset = preset,
+                        artBitmap = artBitmap,
+                        cardNumber = cardNumber,
+                        network = network,
+                        cardType = cardType,
+                        dimAmount = dimAmount,
+                        elevation = 0.dp,
+                        dimAmountProvider = dimAmountProvider,
+                        tiltXProvider = ::currentLightX,
+                        tiltYProvider = ::currentLightY,
+                        dynamicLightingProvider = ::currentDynamicLightingActive,
+                        frostedIntensityProvider = ::currentFrostedIntensity
+                    )
+                } else {
+                    CardFaceBackSurface(
+                        name = name,
+                        issuer = issuer,
+                        numberPreview = numberPreview,
+                        cardNumber = cardNumber,
+                        network = network,
+                        cardType = cardType,
+                        isNumberRevealed = isNumberRevealed,
+                        expiryDisplay = expiryDisplay,
+                        cvvDisplay = cvvDisplay,
+                        preset = preset,
+                        artBitmap = artBitmap,
+                        dimAmount = dimAmount,
+                        elevation = 0.dp,
+                        dimAmountProvider = dimAmountProvider,
+                        tiltXProvider = ::currentLightX,
+                        tiltYProvider = ::currentLightY,
+                        dynamicLightingProvider = ::currentDynamicLightingActive,
+                        frostedIntensityProvider = ::currentFrostedIntensity,
+                        modifier = Modifier.graphicsLayer { scaleX = -1f }
+                    )
+                }
             }
         }
     }

@@ -225,17 +225,16 @@ half4 main(float2 fragCoord) {
 """
 
 /**
- * 三层解析式高斯圆角 SDF 物理投影着色器（Analytical 3-Layer Physical Drop Shadow）：
- * 1. Contact AO（接触暗影）：紧贴卡底边缘，赋予卡片扎实落座分量感；
- * 2. Directional Key Umbra（定向主光本影）：随 3D 倾角产生近实远虚的非对称透视模糊与反方向偏移；
- * 3. Atmospheric Penumbra + Monet Bounce（宽幅空气半影 + 莫奈卡面漫射色晕）：丝滑扩散并自适应深浅色主题，
- *    深色/纯黑模式下自动补偿柔和环境色光晕，彻底解决深色背景无阴影、翻转至侧面阴影断裂消失及硬边裁切问题。
+ * 三层解析式高斯圆角 SDF 物理悬浮底影着色器（Analytical 3-Layer Floating Drop Shadow）：
+ * - 遮挡体内缩并下移至卡面中下部，顶部与左右两侧干净通透，绝不在卡片背后形成灰黑背景墙；
+ * - 翻转时横向保持居中落座（仅随真实握持倾角微幅平移），并按透视梯形收敛远端高度，绝不探出远端卡角；
+ * - 底部在分页容器边界内通过宽幅平滑窗完全归零，彻底消除页码指示点上方的水平硬裁切线。
  */
 private const val CARD_DROP_SHADOW_AGSL = """
 uniform float2 uQuadSize;
 uniform float2 uCardCenter;
 uniform float2 uCardHalfSize;
-uniform float4 uTilt;          // x: sinRotY, y: sinRotX, z: lightX, w: lightY
+uniform float4 uTilt;          // x: sinRotY, y: sinRotX, z: gyroRoll, w: gyroPitch
 uniform float4 uMetrics;       // x: elevPx, y: cornerRadiusPx, z: darkTheme(0/1), w: strength(0..1.3)
 uniform float2 uDpAndFade;     // x: dpPx, y: edgeFadePx
 uniform half4 uTintColor;
@@ -279,53 +278,60 @@ half4 main(float2 fragCoord) {
 
     float sinRotY = uTilt.x;
     float sinRotX = uTilt.y;
-    float lightX = uTilt.z;
-    float lightY = uTilt.w;
+    float gyroRoll = uTilt.z;
+    float gyroPitch = uTilt.w;
 
-    // 3D 倾角近实远虚：翘起的一侧离桌面更远（模糊半径更大、偏移略增），下压一侧更紧实清晰
-    float2 rel = clamp((fragCoord - uCardCenter) / max(uCardHalfSize, float2(1.0)), float2(-1.35), float2(1.35));
-    float liftFactor = clamp(1.0 - rel.x * sinRotY * 0.36 + rel.y * sinRotX * 0.30, 0.65, 1.45);
+    // 匹配卡片 3D 透视近高远低斜率，防止翻转时远端较矮一侧上方露出阴影角
+    float2 rel = clamp((fragCoord - uCardCenter) / max(uCardHalfSize, float2(1.0)), float2(-1.4), float2(1.4));
+    float perspHeightScale = clamp(1.0 - rel.x * sinRotY * 0.16, 0.80, 1.16);
+    float liftFactor = clamp(1.0 - rel.x * sinRotY * 0.22 + rel.y * sinRotX * 0.18, 0.78, 1.26);
 
-    // 第 1 层：紧贴边缘的接触环境光遮蔽（Contact AO）
+    // 遮挡体内缩至卡面宽 88%、高 78%，基准中心下移，使阴影纯粹作为卡片底部的悬浮承托垫而非四周脏雾
+    float2 baseHalf = uCardHalfSize * float2(0.88, 0.78 * perspHeightScale);
+    float downBase = uCardHalfSize.y * 0.13;
+    float shiftX = -gyroRoll * 3.2 * dpPx;
+    float shiftY = -gyroPitch * 2.4 * dpPx;
+
+    // 第 1 层：卡底边缘紧实接触暗影（Contact AO）
     float2 c1 = uCardCenter + float2(
-        -lightX * 1.4 * dpPx - sinRotY * 1.8 * dpPx,
-        min(elevPx * 0.16, 2.8 * dpPx) - lightY * 1.0 * dpPx
+        shiftX * 0.45,
+        downBase + min(elevPx * 0.18, 2.8 * dpPx) + shiftY * 0.4
     );
     float sContact = softRoundShadow(
         fragCoord,
         c1,
-        uCardHalfSize * float2(0.985, 0.985),
+        baseHalf * float2(1.02, 0.96),
         cornerR,
-        max(2.6 * dpPx, elevPx * 0.22) * (0.82 + 0.18 * liftFactor)
+        max(2.4 * dpPx, elevPx * 0.20) * (0.88 + 0.12 * liftFactor)
     );
 
-    // 第 2 层：定向影棚主光源本影（Key Light Umbra）
+    // 第 2 层：向下投射的柔和主本影（Key Umbra）
     float2 c2 = uCardCenter + float2(
-        (-lightX * 5.8 - sinRotY * 4.2) * dpPx,
-        elevPx * 0.50 + (-lightY * 3.6 + sinRotX * 2.8) * dpPx
+        shiftX,
+        downBase + min(elevPx * 0.46, 8.2 * dpPx) + shiftY * 0.8
     );
     float sKey = softRoundShadow(
         fragCoord,
         c2,
-        uCardHalfSize * float2(0.965, 0.972),
+        baseHalf * float2(0.96, 0.90),
         cornerR,
-        max(5.5 * dpPx, elevPx * 0.68) * liftFactor
+        max(4.8 * dpPx, min(elevPx * 0.56, 10.2 * dpPx)) * liftFactor
     );
 
-    // 第 3 层：宽幅柔和空气半影与莫奈色晕（Wide Atmospheric Penumbra）
+    // 第 3 层：通透空气感半影与细腻莫奈色温（Atmospheric Penumbra）
     float2 c3 = uCardCenter + float2(
-        (-lightX * 8.5 - sinRotY * 6.0) * dpPx,
-        elevPx * 0.82 + (-lightY * 5.0 + sinRotX * 3.8) * dpPx
+        shiftX * 1.25,
+        downBase + min(elevPx * 0.68, 11.8 * dpPx) + shiftY
     );
     float sAmbient = softRoundShadow(
         fragCoord,
         c3,
-        uCardHalfSize * float2(0.95, 0.96),
+        baseHalf * float2(0.92, 0.86),
         cornerR,
-        max(10.0 * dpPx, elevPx * 1.24) * liftFactor
+        max(7.5 * dpPx, min(elevPx * 0.88, 15.2 * dpPx)) * liftFactor
     );
 
-    // 画布外边界平滑归零窗（彻底杜绝任何矩形硬边裁切）
+    // 四周与底边宽幅余弦平滑归零窗（在到达父容器边界前彻底衰减为 0，杜绝水平硬切线）
     float borderDist = min(
         min(fragCoord.x, uQuadSize.x - fragCoord.x),
         min(fragCoord.y, uQuadSize.y - fragCoord.y)
@@ -337,29 +343,29 @@ half4 main(float2 fragCoord) {
     float3 shadowRgb;
 
     if (isDark < 0.5) {
-        // 浅色主题：醇厚通透的三层物理灰黑投影 + 半影层细腻莫奈卡面环境漫射色温
-        float a1 = sContact * 0.19 * strength;
-        float a2 = sKey * 0.25 * strength;
-        float a3 = sAmbient * 0.16 * strength;
+        // 浅色暖纸主题：轻盈干净、向下自然消融的三层暖灰半透明投影（拒绝浓黑脏块）
+        float a1 = sContact * 0.13 * strength;
+        float a2 = sKey * 0.15 * strength;
+        float a3 = sAmbient * 0.095 * strength;
         outAlpha = (1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a3)) * windowFade;
 
-        float3 umbraColor = float3(0.035, 0.042, 0.062);
-        float3 penumbraColor = mix(float3(0.06, 0.07, 0.10), tint * 0.42, 0.34);
+        float3 umbraColor = float3(0.055, 0.058, 0.075);
+        float3 penumbraColor = mix(float3(0.08, 0.085, 0.11), tint * 0.40, 0.28);
         float penumbraRatio = clamp(a3 / max(a1 + a2 + a3, 1e-4), 0.0, 1.0);
         shadowRgb = mix(umbraColor, penumbraColor, penumbraRatio);
     } else {
-        // 深色 / 纯黑主题：扎实深邃底影 + 柔和莫奈舞台底光漫射晕，即使在纯黑背景下也有清晰悬浮景深
-        float aUmbra = (sContact * 0.34 + sKey * 0.38) * strength;
-        float aGlow = sAmbient * 0.20 * strength;
-        outAlpha = clamp(aUmbra + aGlow * (1.0 - aUmbra * 0.45), 0.0, 0.85) * windowFade;
+        // 深色 / 纯黑主题：扎实底影 + 克制的莫奈环境底光晕
+        float aUmbra = (sContact * 0.28 + sKey * 0.30) * strength;
+        float aGlow = sAmbient * 0.15 * strength;
+        outAlpha = clamp(aUmbra + aGlow * (1.0 - aUmbra * 0.45), 0.0, 0.78) * windowFade;
 
-        float3 glowTint = mix(float3(0.45, 0.50, 0.62), tint, 0.72) * 0.52;
+        float3 glowTint = mix(float3(0.45, 0.50, 0.62), tint, 0.68) * 0.48;
         float glowRatio = clamp(aGlow / max(aUmbra * 0.65 + aGlow, 1e-4), 0.0, 1.0);
         shadowRgb = mix(float3(0.0, 0.0, 0.0), glowTint, glowRatio * (1.0 - sContact * 0.75));
     }
 
-    float dither = (hash12(floor(fragCoord)) - 0.5) * (1.2 / 255.0);
-    outAlpha = clamp(outAlpha + dither * step(0.003, outAlpha), 0.0, 0.92);
+    float dither = (hash12(floor(fragCoord)) - 0.5) * (1.1 / 255.0);
+    outAlpha = clamp(outAlpha + dither * step(0.003, outAlpha), 0.0, 0.85);
     float3 premul = clamp(shadowRgb * outAlpha, float3(0.0), float3(outAlpha));
 
     return half4(half3(premul), half(outAlpha));
@@ -538,34 +544,35 @@ internal fun Modifier.cardPhysicalDropShadow(
             val cosX = cos(rotXRad).toFloat()
             val sinX = sin(rotXRad).toFloat()
 
-            // 真实物理透视投影宽度：翻转至 90° 侧面时平滑收敛为窄条侧影而非突兀消失
-            val projWidthScale = hypot(cosY, sinY * 0.075f).coerceIn(0.075f, 1f)
-            val projHeightScale = hypot(cosX, sinX * 0.075f).coerceIn(0.76f, 1f)
-            val edgeAtten = (0.48f + 0.52f * abs(cosY)).coerceIn(0.48f, 1f)
+            // 真实物理透视投影宽度：翻转时平滑内缩并柔和降低侧刃浓度，绝不在卡片侧后方残留浓黑块
+            val projWidthScale = hypot(cosY, sinY * 0.055f).coerceIn(0.055f, 1f)
+            val projHeightScale = (1f - 0.08f * sinY * sinY) * hypot(cosX, sinX * 0.06f).coerceIn(0.82f, 1f)
+            val edgeAtten = (0.38f + 0.62f * cosY * cosY).coerceIn(0.38f, 1f)
 
             val effectiveElevDp = elevation.value * (0.35f + 0.65f * extScale)
             val elevPx = effectiveElevDp.dp.toPx()
-            val strength = ((effectiveElevDp / 14f).coerceIn(0.25f, 1.28f) * extScale * edgeAtten)
+            val strength = ((effectiveElevDp / 15f).coerceIn(0.25f, 1.18f) * extScale * edgeAtten)
 
-            val padX = (24.dp + (effectiveElevDp * 0.95f).dp).toPx()
-            val padTop = (16.dp + (effectiveElevDp * 0.55f).dp).toPx()
-            val padBottom = (28.dp + (effectiveElevDp * 1.45f).dp).toPx()
+            // 严格控制在容器安全留白内完成平滑归零（padBottom = 29dp，配合 13dp 归零窗，彻底告别底部水平裁切线）
+            val padX = 20.dp.toPx()
+            val padTop = 8.dp.toPx()
+            val padBottom = 29.dp.toPx()
             val quadW = size.width + padX * 2f
             val quadH = size.height + padTop + padBottom
 
             val halfW = (size.width * 0.5f * projWidthScale).coerceAtLeast(2f)
             val halfH = (size.height * 0.5f * projHeightScale).coerceAtLeast(2f)
-            val centerX = padX + size.width * 0.5f - sinY * 3.dp.toPx()
-            val centerY = padTop + size.height * 0.5f + sinX * 2.dp.toPx()
+            val centerX = padX + size.width * 0.5f
+            val centerY = padTop + size.height * 0.5f
             val cornerPx = (minOf(size.width, size.height) * 0.05f).coerceAtMost(minOf(halfW, halfH))
 
-            val lx = lightXProvider().coerceIn(-1.2f, 1.2f)
-            val ly = lightYProvider().coerceIn(-1.0f, 1.0f)
+            val gx = lightXProvider().coerceIn(-1.0f, 1.0f)
+            val gy = lightYProvider().coerceIn(-1.0f, 1.0f)
 
             shadowShader.setFloatUniform("uQuadSize", quadW, quadH)
             shadowShader.setFloatUniform("uCardCenter", centerX, centerY)
             shadowShader.setFloatUniform("uCardHalfSize", halfW, halfH)
-            shadowShader.setFloatUniform("uTilt", sinY, sinX, lx, ly)
+            shadowShader.setFloatUniform("uTilt", sinY, sinX, gx, gy)
             shadowShader.setFloatUniform(
                 "uMetrics",
                 elevPx,
@@ -573,7 +580,7 @@ internal fun Modifier.cardPhysicalDropShadow(
                 if (isDarkSurface) 1f else 0f,
                 strength
             )
-            shadowShader.setFloatUniform("uDpAndFade", 1.dp.toPx(), 10.dp.toPx())
+            shadowShader.setFloatUniform("uDpAndFade", 1.dp.toPx(), 13.dp.toPx())
             shadowShader.setFloatUniform(
                 "uTintColor",
                 tintColor.red,
