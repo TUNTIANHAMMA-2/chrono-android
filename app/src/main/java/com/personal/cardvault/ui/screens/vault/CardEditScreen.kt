@@ -217,7 +217,9 @@ fun CardEditScreen(
                     expiryDisplay = expiryPreview,
                     cvvDisplay = if (cvv.isNotBlank()) "•••" else "",
                     flipAxis = CardFlipAxis.HORIZONTAL,
-                    elevation = 8.dp,
+                    enableGyroTilt = true,
+                    elevation = 15.dp,
+                    modifier = Modifier.padding(vertical = 6.dp),
                 )
 
                 if (hasArtActions) {

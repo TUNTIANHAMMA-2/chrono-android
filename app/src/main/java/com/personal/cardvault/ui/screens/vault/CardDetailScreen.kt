@@ -43,9 +43,6 @@ import com.personal.cardvault.ui.components.CardVaultIcons
 import com.personal.cardvault.ui.components.FlippableCardFace
 import com.personal.cardvault.ui.components.Preview
 import com.personal.cardvault.ui.components.SensitiveFieldRow
-import com.personal.cardvault.ui.components.StudioSpotlightBackground
-import com.personal.cardvault.ui.components.cardSpotlightAccentColor
-import com.personal.cardvault.ui.components.rememberCardTiltState
 import com.personal.cardvault.ui.theme.CardVaultTheme
 
 /**
@@ -126,7 +123,9 @@ fun CardDetailScreen(
         ) {
             // 实体卡面直接悬浮在纯净画布上：统一左右翻转（支持点按或左右滑动）、进入时自动轻微摇摆提示可翻转、顶部留足 3D 翻转空间避免裁切
             Box(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 FlippableCardFace(
@@ -141,6 +140,7 @@ fun CardDetailScreen(
                     isNumberRevealed = !isNumberMasked,
                     expiryDisplay = expiryDisplay,
                     cvvDisplay = if (isCvvMasked) "•••" else cvv,
+                    elevation = 20.dp,
                     flipAxis = CardFlipAxis.HORIZONTAL,
                     dragToFlip = true,
                     tapToFlip = true,

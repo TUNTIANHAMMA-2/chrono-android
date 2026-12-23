@@ -39,8 +39,8 @@ internal fun normalizeTiltAngles(
     rawRollRad: Float,
     basePitchRad: Float,
     baseRollRad: Float,
-    maxAngleRad: Float = 0.32f, // 约 ±18° 达到自然跟手的 3D 视差倾斜与全息光影
-    deadzone: Float = 0.04f
+    maxAngleRad: Float = 0.26f, // 约 ±15° 即可饱满展开高光轨迹与 3D 立体视差
+    deadzone: Float = 0.012f
 ): CardTiltState {
     val dPitch = wrapAngleRad(rawPitchRad - basePitchRad)
     val dRoll = wrapAngleRad(rawRollRad - baseRollRad)
@@ -145,14 +145,14 @@ fun rememberCardTiltState(enabled: Boolean = true): State<CardTiltState> {
                     prevRawPitch = rawPitch
                     prevRawRoll = rawRoll
 
-                    if (deltaMotion < 0.005f) {
-                        stillFrames = (stillFrames + 1).coerceAtMost(60)
+                    if (deltaMotion < 0.0035f) {
+                        stillFrames = (stillFrames + 1).coerceAtMost(200)
                     } else {
                         stillFrames = 0
                     }
 
-                    // 静止或放平约 0.35s 后自动加速回正；正在晃动时锁定基准角以保证清晰 3D 视差
-                    val recenterRate = if (stillFrames >= 18) 0.065f else 0.002f
+                    // 保持倾斜观察光影时不抢夺回正；仅在新握姿完全静止约 2.2s 后极其柔和地微调基准零点
+                    val recenterRate = if (stillFrames >= 110) 0.012f else 0.0012f
                     basePitch = wrapAngleRad(basePitch + wrapAngleRad(rawPitch - basePitch) * recenterRate)
                     baseRoll = wrapAngleRad(baseRoll + wrapAngleRad(rawRoll - baseRoll) * recenterRate)
                 }
@@ -163,15 +163,15 @@ fun rememberCardTiltState(enabled: Boolean = true): State<CardTiltState> {
                     basePitchRad = basePitch,
                     baseRollRad = baseRoll
                 )
-                // 低通指数平滑，兼顾跟手灵敏度与防抖
-                val alpha = 0.26f
+                // 丝滑低通指数滤波：120Hz 细腻跟手且静置零抖动
+                val alpha = 0.28f
                 smoothPitch += (target.pitch - smoothPitch) * alpha
                 smoothRoll += (target.roll - smoothRoll) * alpha
-                if (kotlin.math.abs(smoothPitch) < 0.005f) smoothPitch = 0f
-                if (kotlin.math.abs(smoothRoll) < 0.005f) smoothRoll = 0f
+                if (kotlin.math.abs(smoothPitch) < 0.0015f) smoothPitch = 0f
+                if (kotlin.math.abs(smoothRoll) < 0.0015f) smoothRoll = 0f
                 val prev = state.value
-                val changedEnough = kotlin.math.abs(smoothPitch - prev.pitch) >= 0.008f ||
-                    kotlin.math.abs(smoothRoll - prev.roll) >= 0.008f ||
+                val changedEnough = kotlin.math.abs(smoothPitch - prev.pitch) >= 0.0018f ||
+                    kotlin.math.abs(smoothRoll - prev.roll) >= 0.0018f ||
                     (smoothPitch == 0f && prev.pitch != 0f) ||
                     (smoothRoll == 0f && prev.roll != 0f)
                 if (changedEnough) {

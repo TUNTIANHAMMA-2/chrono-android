@@ -11,20 +11,30 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 
 /**
  * 受 shader.se 暗房舞台启发的 Android 13+ AGSL RuntimeShader：
@@ -76,8 +86,17 @@ half4 main(float2 fragCoord) {
 }
 """
 
-private const val CARD_GRAIN_AGSL = """
-uniform float uAlpha;
+/**
+ * 单通道零分配 AGSL 实体卡面物理光照着色器（Studio Softbox BRDF + 各向异性清漆扫光 + 精确圆角菲涅尔倒角追光）：
+ * - 静态基准顶光 + 3D 倾角/翻转实时轨道光，静止时依然具备立体影棚层次；
+ * - 向光面清漆软箱高光核 + 丝缎漫反射晕，背光侧自然体积明暗衰减（绝不发灰泛白）；
+ * - 精确匹配 5% 圆角 SDF 的双侧金属/哑光切角追光与微色散虹彩；
+ * - 单次预乘 SrcOver 混合同时完成高光提亮与背光压暗，零堆内存分配、零色带抖动。
+ */
+private const val CARD_PHYSICAL_LIGHT_AGSL = """
+uniform float2 uSize;
+uniform float4 uLight;    // x: tiltX, y: tiltY, z: frostedIntensity, w: motionEnergy
+uniform float4 uSurface;  // x: isCustomArt(0/1), y: surfaceLuma(0..1), z: cornerRadiusPx, w: densityPx
 
 float hash12(float2 p) {
     float3 p3 = fract(float3(p.xyx) * 0.1031);
@@ -85,10 +104,265 @@ float hash12(float2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+float sdRoundBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
+}
+
 half4 main(float2 fragCoord) {
-    float n = hash12(floor(fragCoord));
-    half v = half(step(0.5, n));
-    return half4(v, v, v, half(uAlpha * abs(n - 0.5) * 2.0));
+    float2 sz = max(uSize, float2(1.0));
+    float2 uv = fragCoord / sz;
+    float aspect = sz.x / sz.y;
+
+    float tiltX = uLight.x;
+    float tiltY = uLight.y;
+    float frosted = clamp(uLight.z, 0.0, 1.0);
+    float motion = clamp(uLight.w, 0.0, 1.4);
+    float isArt = uSurface.x;
+    float surfLuma = clamp(uSurface.y, 0.0, 1.0);
+    float cornerR = uSurface.z;
+    float dpPx = max(uSurface.w, 1.0);
+
+    // 影棚左上 35° 主光源基准 + 陀螺仪/翻转实时偏移
+    float2 baseKeyUv = float2(0.28, 0.22);
+    float2 lightUv = float2(
+        clamp(baseKeyUv.x + tiltX * 0.56, -0.22, 1.22),
+        clamp(baseKeyUv.y + tiltY * 0.46, -0.20, 1.20)
+    );
+    float2 lightDir = normalize(float2(
+        -0.42 + tiltX * 1.15,
+        -0.52 + tiltY * 0.95
+    ));
+
+    // 1. 2D 椭圆影棚柔光箱漫反射（Softbox Specular Lobe）
+    float2 delta = (uv - lightUv) * float2(aspect * 0.82, 1.08);
+    float rotAngle = 0.52 + tiltX * 0.34;
+    float ca = cos(rotAngle);
+    float sa = sin(rotAngle);
+    float2 rotD = float2(ca * delta.x + sa * delta.y, -sa * delta.x + ca * delta.y);
+
+    float softbox = exp(-dot(rotD * float2(0.88, 1.42), rotD * float2(0.88, 1.42)) * 2.35);
+    float specCore = exp(-dot(rotD * float2(1.35, 2.65), rotD * float2(1.35, 2.65)) * 5.6);
+
+    // 2. 各向异性丝缎清漆扫光带（翻转与倾斜时呈现细腻斜向流光）
+    float sweepCoord = (uv.x - 0.5) * ca + (uv.y - 0.5) * sa - tiltX * 0.48 - tiltY * 0.22;
+    float anisoBand = exp(-sweepCoord * sweepCoord * 15.5) * (0.28 + 0.72 * clamp(motion * 1.1, 0.0, 1.0));
+    float satinWide = exp(-sweepCoord * sweepCoord * 4.2) * frosted;
+
+    // 根据哑光纯色卡 / 自定义卡面图 / 浅色莫奈背自适应高光权重，避免浅色卡过曝或纯黑卡发灰
+    float artAtten = mix(1.0, 0.78, isArt) * mix(1.0, 0.76, smoothstep(0.45, 0.85, surfLuma));
+    float highlightAlpha = (
+        softbox * (0.14 + 0.08 * motion) +
+        specCore * (0.13 + 0.16 * motion) +
+        anisoBand * (0.10 + 0.14 * motion) +
+        satinWide * 0.08
+    ) * artAtten;
+
+    // 微妙冷暖影棚光色温（中心暖白高光核，外缘极淡天青冷调漫射）
+    float3 highlightRgb = mix(
+        float3(0.93, 0.96, 1.00),
+        float3(1.00, 0.99, 0.97),
+        clamp(specCore * 1.4 + anisoBand, 0.0, 1.0)
+    );
+
+    // 3. 背光侧立体体积明暗衰减（Lambertian Attitude Falloff，赋予真实 3D 倾角厚重感）
+    float2 centeredUv = uv - float2(0.5);
+    float facing = dot(centeredUv * float2(aspect, 1.0), lightDir);
+    float shadowSide = 1.0 - smoothstep(-0.82, -0.04, facing);
+    float shadeStrength = mix(0.125, 0.075, isArt) * (0.62 + 0.55 * clamp(motion, 0.0, 1.0));
+    float darkAlpha = shadowSide * shadeStrength;
+
+    // 4. 精确 5% 圆角 SDF 立体金属/磨砂倒角追光（消除旧版 16dp 圆角错位问题，纯代数运算规避移动端 pow(0) NaN）
+    float2 halfBox = sz * 0.5;
+    float2 pCenter = fragCoord - halfBox;
+    float distEdge = -sdRoundBox(pCenter, halfBox, cornerR); // 卡面内部 > 0，边缘 = 0
+
+    float rOuter = max(distEdge - 0.60 * dpPx, 0.0) / (0.95 * dpPx);
+    float outerRimMask = exp(-rOuter * rOuter);
+    float rInner = max(distEdge - 1.85 * dpPx, 0.0) / (1.45 * dpPx);
+    float innerChamferMask = exp(-rInner * rInner);
+
+    float2 edgeNormal = normalize(pCenter / max(halfBox, float2(1.0)) + float2(1e-4, 1e-4));
+    float rimFacing = clamp(dot(edgeNormal, lightDir) * 0.5 + 0.5, 0.0, 1.0);
+    float rimSpecular = rimFacing * rimFacing * sqrt(rimFacing);
+    float invFacing = 1.0 - rimFacing;
+    float rimOpposite = invFacing * invFacing * invFacing;
+
+    float rimLightAlpha = outerRimMask * (0.11 + 0.54 * rimSpecular + 0.15 * motion * rimSpecular) +
+        innerChamferMask * (0.04 + 0.12 * rimSpecular);
+
+    // 大倾角光学微色散虹彩（仅沿受光倒角边缘克制浮现）
+    float3 rimColor = float3(0.97, 0.98, 1.0);
+    if (motion > 0.12) {
+        float dispersion = clamp((motion - 0.12) * 0.65, 0.0, 0.42);
+        float phase = (edgeNormal.x * 1.9 - edgeNormal.y * 1.5) + tiltX * 2.2 + tiltY * 1.2;
+        float3 prism = float3(
+            0.56 + 0.44 * cos(phase),
+            0.58 + 0.42 * cos(phase + 2.094),
+            0.66 + 0.34 * cos(phase + 4.188)
+        );
+        rimColor = mix(rimColor, prism, dispersion * outerRimMask);
+    }
+
+    // 底部背光切边极轻微内暗线（增强卡片物理厚度边界）
+    darkAlpha = clamp(darkAlpha + outerRimMask * rimOpposite * 0.16, 0.0, 0.32);
+
+    // 合并表面高光与边缘倒角高光
+    float totalLightA = clamp(highlightAlpha + rimLightAlpha * (1.0 - highlightAlpha * 0.5), 0.0, 0.72);
+    float rimWeight = clamp(rimLightAlpha / max(highlightAlpha + rimLightAlpha, 1e-4), 0.0, 1.0);
+    float3 finalLightRgb = mix(highlightRgb, rimColor, rimWeight);
+
+    // 微抖动防 8-bit 暗部色带
+    float dither = (hash12(floor(fragCoord)) - 0.5) * (1.0 / 255.0);
+    totalLightA = clamp(totalLightA + dither, 0.0, 0.75);
+
+    // 精确双层光学合成（先乘背光衰减 1-darkAlpha，再叠受光高光 totalLightA）
+    float outAlpha = clamp(darkAlpha + totalLightA - darkAlpha * totalLightA, 0.0, 1.0);
+    float3 premulRgb = clamp(finalLightRgb * totalLightA, float3(0.0), float3(outAlpha));
+
+    return half4(half3(premulRgb), half(outAlpha));
+}
+"""
+
+/**
+ * 三层解析式高斯圆角 SDF 物理投影着色器（Analytical 3-Layer Physical Drop Shadow）：
+ * 1. Contact AO（接触暗影）：紧贴卡底边缘，赋予卡片扎实落座分量感；
+ * 2. Directional Key Umbra（定向主光本影）：随 3D 倾角产生近实远虚的非对称透视模糊与反方向偏移；
+ * 3. Atmospheric Penumbra + Monet Bounce（宽幅空气半影 + 莫奈卡面漫射色晕）：丝滑扩散并自适应深浅色主题，
+ *    深色/纯黑模式下自动补偿柔和环境色光晕，彻底解决深色背景无阴影、翻转至侧面阴影断裂消失及硬边裁切问题。
+ */
+private const val CARD_DROP_SHADOW_AGSL = """
+uniform float2 uQuadSize;
+uniform float2 uCardCenter;
+uniform float2 uCardHalfSize;
+uniform float4 uTilt;          // x: sinRotY, y: sinRotX, z: lightX, w: lightY
+uniform float4 uMetrics;       // x: elevPx, y: cornerRadiusPx, z: darkTheme(0/1), w: strength(0..1.3)
+uniform float2 uDpAndFade;     // x: dpPx, y: edgeFadePx
+uniform half4 uTintColor;
+
+float hash12(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float erfApprox(float x) {
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 + (0.278393 + (0.230389 + 0.078108 * a * a) * a) * a;
+    t *= t;
+    return s - s / (t * t);
+}
+
+float sdRoundBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
+}
+
+float softRoundShadow(float2 p, float2 center, float2 halfSize, float r, float sigma) {
+    float s = max(sigma, 0.6);
+    float safeR = min(r, min(halfSize.x, halfSize.y));
+    float d = sdRoundBox(p - center, halfSize, safeR);
+    float edgeIntegral = 0.5 * (1.0 - erfApprox(d / (1.41421356 * s)));
+    float energyX = erfApprox(halfSize.x / (1.08 * s));
+    float energyY = erfApprox(halfSize.y / (1.08 * s));
+    return edgeIntegral * energyX * energyY;
+}
+
+half4 main(float2 fragCoord) {
+    float elevPx = uMetrics.x;
+    float cornerR = uMetrics.y;
+    float isDark = uMetrics.z;
+    float strength = uMetrics.w;
+    float dpPx = max(uDpAndFade.x, 1.0);
+    float fadePx = max(uDpAndFade.y, 1.0);
+
+    float sinRotY = uTilt.x;
+    float sinRotX = uTilt.y;
+    float lightX = uTilt.z;
+    float lightY = uTilt.w;
+
+    // 3D 倾角近实远虚：翘起的一侧离桌面更远（模糊半径更大、偏移略增），下压一侧更紧实清晰
+    float2 rel = clamp((fragCoord - uCardCenter) / max(uCardHalfSize, float2(1.0)), float2(-1.35), float2(1.35));
+    float liftFactor = clamp(1.0 - rel.x * sinRotY * 0.36 + rel.y * sinRotX * 0.30, 0.65, 1.45);
+
+    // 第 1 层：紧贴边缘的接触环境光遮蔽（Contact AO）
+    float2 c1 = uCardCenter + float2(
+        -lightX * 1.4 * dpPx - sinRotY * 1.8 * dpPx,
+        min(elevPx * 0.16, 2.8 * dpPx) - lightY * 1.0 * dpPx
+    );
+    float sContact = softRoundShadow(
+        fragCoord,
+        c1,
+        uCardHalfSize * float2(0.985, 0.985),
+        cornerR,
+        max(2.6 * dpPx, elevPx * 0.22) * (0.82 + 0.18 * liftFactor)
+    );
+
+    // 第 2 层：定向影棚主光源本影（Key Light Umbra）
+    float2 c2 = uCardCenter + float2(
+        (-lightX * 5.8 - sinRotY * 4.2) * dpPx,
+        elevPx * 0.50 + (-lightY * 3.6 + sinRotX * 2.8) * dpPx
+    );
+    float sKey = softRoundShadow(
+        fragCoord,
+        c2,
+        uCardHalfSize * float2(0.965, 0.972),
+        cornerR,
+        max(5.5 * dpPx, elevPx * 0.68) * liftFactor
+    );
+
+    // 第 3 层：宽幅柔和空气半影与莫奈色晕（Wide Atmospheric Penumbra）
+    float2 c3 = uCardCenter + float2(
+        (-lightX * 8.5 - sinRotY * 6.0) * dpPx,
+        elevPx * 0.82 + (-lightY * 5.0 + sinRotX * 3.8) * dpPx
+    );
+    float sAmbient = softRoundShadow(
+        fragCoord,
+        c3,
+        uCardHalfSize * float2(0.95, 0.96),
+        cornerR,
+        max(10.0 * dpPx, elevPx * 1.24) * liftFactor
+    );
+
+    // 画布外边界平滑归零窗（彻底杜绝任何矩形硬边裁切）
+    float borderDist = min(
+        min(fragCoord.x, uQuadSize.x - fragCoord.x),
+        min(fragCoord.y, uQuadSize.y - fragCoord.y)
+    );
+    float windowFade = smoothstep(0.0, fadePx, borderDist);
+
+    float3 tint = float3(uTintColor.rgb);
+    float outAlpha;
+    float3 shadowRgb;
+
+    if (isDark < 0.5) {
+        // 浅色主题：醇厚通透的三层物理灰黑投影 + 半影层细腻莫奈卡面环境漫射色温
+        float a1 = sContact * 0.19 * strength;
+        float a2 = sKey * 0.25 * strength;
+        float a3 = sAmbient * 0.16 * strength;
+        outAlpha = (1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a3)) * windowFade;
+
+        float3 umbraColor = float3(0.035, 0.042, 0.062);
+        float3 penumbraColor = mix(float3(0.06, 0.07, 0.10), tint * 0.42, 0.34);
+        float penumbraRatio = clamp(a3 / max(a1 + a2 + a3, 1e-4), 0.0, 1.0);
+        shadowRgb = mix(umbraColor, penumbraColor, penumbraRatio);
+    } else {
+        // 深色 / 纯黑主题：扎实深邃底影 + 柔和莫奈舞台底光漫射晕，即使在纯黑背景下也有清晰悬浮景深
+        float aUmbra = (sContact * 0.34 + sKey * 0.38) * strength;
+        float aGlow = sAmbient * 0.20 * strength;
+        outAlpha = clamp(aUmbra + aGlow * (1.0 - aUmbra * 0.45), 0.0, 0.85) * windowFade;
+
+        float3 glowTint = mix(float3(0.45, 0.50, 0.62), tint, 0.72) * 0.52;
+        float glowRatio = clamp(aGlow / max(aUmbra * 0.65 + aGlow, 1e-4), 0.0, 1.0);
+        shadowRgb = mix(float3(0.0, 0.0, 0.0), glowTint, glowRatio * (1.0 - sContact * 0.75));
+    }
+
+    float dither = (hash12(floor(fragCoord)) - 0.5) * (1.2 / 255.0);
+    outAlpha = clamp(outAlpha + dither * step(0.003, outAlpha), 0.0, 0.92);
+    float3 premul = clamp(shadowRgb * outAlpha, float3(0.0), float3(outAlpha));
+
+    return half4(half3(premul), half(outAlpha));
 }
 """
 
@@ -144,6 +418,196 @@ fun StudioSpotlightBackground(
             }
         }
         content()
+    }
+}
+
+/**
+ * 实体卡面 GPU 物理光影层（AGSL 单 Pass 软箱镜面光 + 丝缎漫反射 + 背光体积衰减 + 精确 5% 圆角菲涅尔倒角追光）。
+ * 在 `@Preview` 模式下自动回退到高对比双层 Canvas 光照渲染。
+ */
+@Composable
+internal fun CardPhysicalLightOverlay(
+    isCustomArt: Boolean,
+    surfaceLuma: Float,
+    tiltXProvider: () -> Float,
+    tiltYProvider: () -> Float,
+    frostedIntensityProvider: () -> Float,
+    modifier: Modifier = Modifier
+) {
+    val isPreview = LocalInspectionMode.current
+    val useAgsl = !isPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+    if (useAgsl) {
+        val shader = remember { RuntimeShader(CARD_PHYSICAL_LIGHT_AGSL) }
+        val shaderBrush = remember(shader) { ShaderBrush(shader) }
+        Box(
+            modifier = modifier.drawBehind {
+                val w = size.width.coerceAtLeast(1f)
+                val h = size.height.coerceAtLeast(1f)
+                val tx = tiltXProvider().coerceIn(-1.35f, 1.35f)
+                val ty = tiltYProvider().coerceIn(-1.15f, 1.15f)
+                val frosted = frostedIntensityProvider().coerceIn(0f, 1f)
+                val motion = hypot(tx, ty).coerceIn(0f, 1.4f)
+                val cornerPx = minOf(w, h) * 0.05f
+
+                shader.setFloatUniform("uSize", w, h)
+                shader.setFloatUniform("uLight", tx, ty, frosted, motion)
+                shader.setFloatUniform(
+                    "uSurface",
+                    if (isCustomArt) 1f else 0f,
+                    surfaceLuma.coerceIn(0f, 1f),
+                    cornerPx,
+                    1.dp.toPx()
+                )
+                drawRect(brush = shaderBrush)
+            }
+        )
+    } else {
+        // Preview 高质感回退：模拟左上影棚柔光箱 + 5% 精确圆角切边追光
+        Box(
+            modifier = modifier.drawWithCache {
+                val cornerPx = minOf(size.width, size.height) * 0.05f
+                val cornerRadius = CornerRadius(cornerPx, cornerPx)
+                val rimStroke = Stroke(width = 1.15.dp.toPx())
+                onDrawBehind {
+                    val tx = tiltXProvider()
+                    val ty = tiltYProvider()
+                    val w = size.width
+                    val h = size.height
+                    val keyCenter = Offset(w * (0.28f + tx * 0.52f), h * (0.22f + ty * 0.44f))
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = if (isCustomArt) 0.22f else 0.26f),
+                                Color.White.copy(alpha = 0.07f),
+                                Color.Transparent
+                            ),
+                            center = keyCenter,
+                            radius = maxOf(w, h) * 0.72f
+                        )
+                    )
+                    drawRoundRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.48f),
+                                Color.White.copy(alpha = 0.10f),
+                                Color.Black.copy(alpha = 0.14f)
+                            ),
+                            start = Offset(w * (0.15f + tx * 0.35f), 0f),
+                            end = Offset(w * (0.85f - tx * 0.35f), h)
+                        ),
+                        cornerRadius = cornerRadius,
+                        style = rimStroke
+                    )
+                }
+            }
+        )
+    }
+}
+
+/**
+ * 为 3D 悬浮卡片挂载三层解析式物理投影（Contact AO + 定向本影 + 宽幅莫奈环境半影）。
+ * 全程零每帧对象分配、零 `BlurMaskFilter` 缓存抖动、零边缘硬裁切。
+ */
+@Composable
+internal fun Modifier.cardPhysicalDropShadow(
+    elevation: Dp,
+    tintColor: Color,
+    totalRotYProvider: () -> Float,
+    totalRotXProvider: () -> Float,
+    lightXProvider: () -> Float,
+    lightYProvider: () -> Float,
+    elevationScaleProvider: (() -> Float)? = null
+): Modifier {
+    val isPreview = LocalInspectionMode.current
+    val useAgsl = !isPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val bgColor = MaterialTheme.colorScheme.background
+    val isDarkSurface = (0.2126f * bgColor.red + 0.7152f * bgColor.green + 0.0722f * bgColor.blue) < 0.26f
+
+    if (useAgsl) {
+        val shadowShader = remember { RuntimeShader(CARD_DROP_SHADOW_AGSL) }
+        val shadowBrush = remember(shadowShader) { ShaderBrush(shadowShader) }
+        return this.drawBehind {
+            val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1.15f) ?: 1f
+            if (elevation.value <= 0.2f || extScale <= 0.02f) return@drawBehind
+
+            val rotYRad = totalRotYProvider() * (PI / 180.0)
+            val rotXRad = totalRotXProvider() * (PI / 180.0)
+            val cosY = cos(rotYRad).toFloat()
+            val sinY = sin(rotYRad).toFloat()
+            val cosX = cos(rotXRad).toFloat()
+            val sinX = sin(rotXRad).toFloat()
+
+            // 真实物理透视投影宽度：翻转至 90° 侧面时平滑收敛为窄条侧影而非突兀消失
+            val projWidthScale = hypot(cosY, sinY * 0.075f).coerceIn(0.075f, 1f)
+            val projHeightScale = hypot(cosX, sinX * 0.075f).coerceIn(0.76f, 1f)
+            val edgeAtten = (0.48f + 0.52f * abs(cosY)).coerceIn(0.48f, 1f)
+
+            val effectiveElevDp = elevation.value * (0.35f + 0.65f * extScale)
+            val elevPx = effectiveElevDp.dp.toPx()
+            val strength = ((effectiveElevDp / 14f).coerceIn(0.25f, 1.28f) * extScale * edgeAtten)
+
+            val padX = (24.dp + (effectiveElevDp * 0.95f).dp).toPx()
+            val padTop = (16.dp + (effectiveElevDp * 0.55f).dp).toPx()
+            val padBottom = (28.dp + (effectiveElevDp * 1.45f).dp).toPx()
+            val quadW = size.width + padX * 2f
+            val quadH = size.height + padTop + padBottom
+
+            val halfW = (size.width * 0.5f * projWidthScale).coerceAtLeast(2f)
+            val halfH = (size.height * 0.5f * projHeightScale).coerceAtLeast(2f)
+            val centerX = padX + size.width * 0.5f - sinY * 3.dp.toPx()
+            val centerY = padTop + size.height * 0.5f + sinX * 2.dp.toPx()
+            val cornerPx = (minOf(size.width, size.height) * 0.05f).coerceAtMost(minOf(halfW, halfH))
+
+            val lx = lightXProvider().coerceIn(-1.2f, 1.2f)
+            val ly = lightYProvider().coerceIn(-1.0f, 1.0f)
+
+            shadowShader.setFloatUniform("uQuadSize", quadW, quadH)
+            shadowShader.setFloatUniform("uCardCenter", centerX, centerY)
+            shadowShader.setFloatUniform("uCardHalfSize", halfW, halfH)
+            shadowShader.setFloatUniform("uTilt", sinY, sinX, lx, ly)
+            shadowShader.setFloatUniform(
+                "uMetrics",
+                elevPx,
+                cornerPx,
+                if (isDarkSurface) 1f else 0f,
+                strength
+            )
+            shadowShader.setFloatUniform("uDpAndFade", 1.dp.toPx(), 10.dp.toPx())
+            shadowShader.setFloatUniform(
+                "uTintColor",
+                tintColor.red,
+                tintColor.green,
+                tintColor.blue,
+                1f
+            )
+
+            translate(left = -padX, top = -padTop) {
+                drawRect(
+                    brush = shadowBrush,
+                    size = Size(quadW, quadH)
+                )
+            }
+        }
+    } else {
+        // Preview 回退：双层柔和叠影（接触影 + 扩散半影）
+        return this.drawBehind {
+            val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
+            if (elevation.value <= 0.2f || extScale <= 0.02f) return@drawBehind
+            val corner = CornerRadius(minOf(size.width, size.height) * 0.05f)
+            drawRoundRect(
+                color = Color.Black.copy(alpha = 0.14f * extScale),
+                topLeft = Offset(4.dp.toPx(), 10.dp.toPx()),
+                size = Size(size.width - 8.dp.toPx(), size.height),
+                cornerRadius = corner
+            )
+            drawRoundRect(
+                color = Color.Black.copy(alpha = 0.18f * extScale),
+                topLeft = Offset(2.dp.toPx(), 3.dp.toPx()),
+                size = Size(size.width - 4.dp.toPx(), size.height),
+                cornerRadius = corner
+            )
+        }
     }
 }
 

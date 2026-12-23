@@ -1,6 +1,8 @@
 package com.personal.cardvault.ui.components
 
-import android.graphics.BlurMaskFilter
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Shader
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -56,13 +58,14 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathOperation
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import java.util.Collections
 import java.util.WeakHashMap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -169,7 +172,7 @@ fun FlippableCardFace(
     expiryDisplay: String = "",
     cvvDisplay: String = "",
     dimAmount: Float = 0f,
-    elevation: Dp = 14.dp,
+    elevation: Dp = 18.dp,
     flipAxis: CardFlipAxis = CardFlipAxis.HORIZONTAL,
     flipEnabled: Boolean = true,
     allowHorizontalSwitch: Boolean = false,
@@ -183,7 +186,9 @@ fun FlippableCardFace(
     onFlippedChange: ((Boolean) -> Unit)? = null,
     onClick: (() -> Unit)? = null,
     dimAmountProvider: (() -> Float)? = null,
-    elevationScaleProvider: (() -> Float)? = null
+    elevationScaleProvider: (() -> Float)? = null,
+    externalTiltXProvider: (() -> Float)? = null,
+    externalTiltYProvider: (() -> Float)? = null
 ) {
     val scope = rememberCoroutineScope()
     val flipAnim = remember(initialFlipped) { Animatable(if (flipped ?: initialFlipped) 180f else 0f) }
@@ -347,94 +352,55 @@ fun FlippableCardFace(
     val showingBack by remember {
         derivedStateOf { isBackAngle(flipAnim.value + peekAnim.value) }
     }
-    val isEdgeVisible by remember(enableGyroTilt) {
-        derivedStateOf {
-            val raw = flipAnim.value + peekAnim.value
-            val gy = if (enableGyroTilt) gyroTilt.roll * 14f else 0f
-            abs(sin((raw + gy) * (PI / 180.0)).toFloat()) > 0.06f
-        }
-    }
-    // 翻转过程自带自然扫光与磨砂高光，配合陀螺仪/重力实时视差角驱动卡面高光与全息镭射反光；
-    // 通过函数提供器把动画/传感器状态读取延迟到 graphicsLayer 与 Draw 阶段，避免 120Hz 逐帧重组。
+    // 翻转过程自带自然扫光与磨砂高光，配合陀螺仪/重力实时视差角与外部轮播倾角共同驱动卡面物理光影与全息反光；
+    // 通过函数提供器把动画/传感器状态读取延迟到 graphicsLayer 与 Draw 阶段，保持 120Hz 零重组与零堆分配。
     fun currentRawAngle(): Float = flipAnim.value + peekAnim.value
     fun currentFlipGlint(): Float = sin(currentRawAngle() * (PI / 180.0)).toFloat()
-    fun currentLightX(): Float = ((if (enableGyroTilt) gyroTilt.roll else 0f) + currentFlipGlint() * 0.82f).coerceIn(-1.2f, 1.2f)
-    fun currentLightY(): Float = (if (enableGyroTilt) gyroTilt.pitch else 0f).coerceIn(-1f, 1f)
-    fun currentDynamicLightingActive(): Boolean = enableGyroTilt || abs(currentFlipGlint()) > 0.02f
+    fun currentExtTiltX(): Float = externalTiltXProvider?.invoke() ?: 0f
+    fun currentExtTiltY(): Float = externalTiltYProvider?.invoke() ?: 0f
+    fun currentLightX(): Float = (
+        (if (enableGyroTilt) gyroTilt.roll else 0f) +
+            currentExtTiltX() +
+            currentFlipGlint() * 0.92f
+        ).coerceIn(-1.3f, 1.3f)
+    fun currentLightY(): Float = (
+        (if (enableGyroTilt) gyroTilt.pitch else 0f) +
+            currentExtTiltY()
+        ).coerceIn(-1.1f, 1.1f)
+    fun currentDynamicLightingActive(): Boolean =
+        enableGyroTilt ||
+            abs(currentFlipGlint()) > 0.015f ||
+            abs(currentExtTiltX()) > 0.015f ||
+            abs(currentExtTiltY()) > 0.015f
     fun currentTotalRotY(): Float = currentRawAngle() + if (enableGyroTilt) gyroTilt.roll * 14f else 0f
     fun currentTotalRotX(): Float = if (enableGyroTilt) -gyroTilt.pitch * 11f else 0f
     fun currentEdgeVisibility(): Float = abs(sin(currentTotalRotY() * (PI / 180.0)).toFloat()).coerceIn(0f, 1f)
-    fun currentFrostedIntensity(): Float = (0.35f + currentEdgeVisibility() * 0.65f).coerceIn(0f, 1f)
+    fun currentFrostedIntensity(): Float = (0.38f + currentEdgeVisibility() * 0.62f).coerceIn(0f, 1f)
 
-    // 根据卡面本身莫奈色板自动派生同色系深哑光/金属切边色，杜绝违和的刺眼纯白边条
+    // 根据卡面本身莫奈色板自动派生同色系深哑光/金属切边色与柔和环境投影色温
     val edgePalette = remember(artBitmap, preset) {
         artBitmap?.let(::extractMonetBackPalette) ?: presetPalette(preset)
     }
-
-    // 复用底层柔和投影画笔，避免 3D 透视旋转层直接设置 RenderNode.shadowElevation 触发 Skia/HWUI 阴影畸变与硬边裁切
-    val shadowPaint = remember {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            style = android.graphics.Paint.Style.FILL
-        }
+    val shadowTintColor = remember(artBitmap, preset) {
+        cardSpotlightAccentColor(artBitmap, preset)
     }
-    val lastShadowBlurPx = remember { FloatArray(1) { -1f } }
 
     Box(
         modifier = modifier
             .then(gestureModifier)
-            .drawBehind {
-                val flipShadowScale = (1f - abs(currentFlipGlint())).coerceIn(0f, 1f).let { it * it }
-                val externalShadowScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1f) ?: 1f
-                val effectiveElevationDp = elevation.value * flipShadowScale * externalShadowScale
-                if (effectiveElevationDp <= 0.25f) return@drawBehind
-
-                val elevationFactor = (effectiveElevationDp / 12f).coerceIn(0f, 1.25f)
-                val blurPx = (effectiveElevationDp * 0.85f).dp.toPx().coerceIn(1f, 10.5.dp.toPx())
-                val quantizedBlurPx = round(blurPx * 2f) * 0.5f
-                if (quantizedBlurPx != lastShadowBlurPx[0]) {
-                    lastShadowBlurPx[0] = quantizedBlurPx
-                    shadowPaint.maskFilter = BlurMaskFilter(quantizedBlurPx, BlurMaskFilter.Blur.NORMAL)
-                }
-
-                val shadowAlpha = (
-                    0.18f * elevationFactor.coerceAtMost(1f) +
-                        0.03f * (elevationFactor - 1f).coerceAtLeast(0f)
-                    ).coerceIn(0f, 0.22f)
-                shadowPaint.color = android.graphics.Color.argb((shadowAlpha * 255f).toInt(), 0, 0, 0)
-
-                val rotYRad = currentTotalRotY() * (PI / 180.0)
-                val rotXRad = currentTotalRotX() * (PI / 180.0)
-                val widthScale = abs(cos(rotYRad)).toFloat().coerceIn(0.18f, 1f)
-                val heightScale = abs(cos(rotXRad)).toFloat().coerceIn(0.75f, 1f)
-
-                val insetX = 3.dp.toPx()
-                val insetTop = 3.dp.toPx()
-                val insetBottom = 2.5.dp.toPx()
-                val offsetYPx = (effectiveElevationDp * 0.36f).dp.toPx().coerceAtMost(4.5.dp.toPx())
-
-                val halfW = ((size.width - insetX * 2f) * widthScale * 0.5f).coerceAtLeast(1f)
-                val halfH = ((size.height - insetTop - insetBottom) * heightScale * 0.5f).coerceAtLeast(1f)
-                val centerX = size.width * 0.5f - sin(rotYRad).toFloat() * 3.5.dp.toPx()
-                val centerY = size.height * 0.5f +
-                    (insetTop - insetBottom) * 0.5f +
-                    offsetYPx +
-                    sin(rotXRad).toFloat() * 2.5.dp.toPx()
-                val cornerRadius = (minOf(size.width, size.height) * 0.05f).coerceAtMost(minOf(halfW, halfH))
-
-                drawContext.canvas.nativeCanvas.drawRoundRect(
-                    centerX - halfW,
-                    centerY - halfH,
-                    centerX + halfW,
-                    centerY + halfH,
-                    cornerRadius,
-                    cornerRadius,
-                    shadowPaint
-                )
-            }
+            .cardPhysicalDropShadow(
+                elevation = elevation,
+                tintColor = shadowTintColor,
+                totalRotYProvider = ::currentTotalRotY,
+                totalRotXProvider = ::currentTotalRotX,
+                lightXProvider = ::currentLightX,
+                lightYProvider = ::currentLightY,
+                elevationScaleProvider = elevationScaleProvider
+            )
     ) {
-        // 真实 ISO ID-1 比例卡片物理厚度层（3.0dp，10 层亚像素连续切边；自动保持与卡面一致的明暗亮度，浅色卡绝不发黑）
-        if (isEdgeVisible) {
-            val layerCount = 10
+        // 真实 ISO ID-1 比例卡片物理厚度层（3.0dp，8 层亚像素连续切边；常驻挂载通过 alpha 显隐彻底消除倾角临界点重组，drawWithCache 零每帧 Brush 分配）
+        if (flipEnabled || enableGyroTilt) {
+            val layerCount = 8
             val maxThicknessDp = 3.0.dp
             val edgeColors = remember(edgePalette) {
                 val avgLuma = (
@@ -473,9 +439,9 @@ fun FlippableCardFace(
                     )
                 }
                 val bevelHighlight = Color(
-                    red = (edgeTopBase.red * 0.55f + 0.42f).coerceIn(0f, 1f),
-                    green = (edgeTopBase.green * 0.55f + 0.42f).coerceIn(0f, 1f),
-                    blue = (edgeTopBase.blue * 0.55f + 0.44f).coerceIn(0f, 1f),
+                    red = (edgeTopBase.red * 0.50f + 0.48f).coerceIn(0f, 1f),
+                    green = (edgeTopBase.green * 0.50f + 0.48f).coerceIn(0f, 1f),
+                    blue = (edgeTopBase.blue * 0.50f + 0.50f).coerceIn(0f, 1f),
                     alpha = 1f
                 )
                 Quad(isLightCard, edgeTopBase, edgeBottomBase, bevelHighlight)
@@ -487,8 +453,9 @@ fun FlippableCardFace(
 
             for (layer in layerCount downTo 1) {
                 val frac = layer.toFloat() / layerCount.toFloat()
-                val depthShade = if (isLightCard) 1f - frac * 0.12f else 1f - frac * 0.22f
+                val depthShade = if (isLightCard) 1f - frac * 0.11f else 1f - frac * 0.20f
                 val layerScale = 1f - frac * 0.002f
+                val midProfile = (1f - abs(frac - 0.36f) * 2.2f).coerceIn(0f, 1f)
 
                 Box(
                     modifier = Modifier
@@ -498,39 +465,56 @@ fun FlippableCardFace(
                             val totalRotY = currentTotalRotY()
                             val rotYRad = totalRotY * (PI / 180.0)
                             val edgeSinY = sin(rotYRad).toFloat()
-                            val edgeCosY = cos(rotYRad).toFloat()
                             val edgeVis = abs(edgeSinY).coerceIn(0f, 1f)
-                            val edgeDir = if (edgeSinY * edgeCosY >= 0f) -1f else 1f
-                            cameraDistance = 16f * density
-                            rotationY = totalRotY
-                            rotationX = currentTotalRotX()
-                            scaleX = layerScale
-                            scaleY = layerScale
-                            translationX = edgeDir * frac * maxThicknessDp.toPx() * edgeVis
-                            alpha = ((edgeVis - 0.06f) / 0.14f).coerceIn(0f, 1f)
-                            shape = StandardCardShape
-                            clip = true
+                            if (edgeVis <= 0.025f) {
+                                alpha = 0f
+                            } else {
+                                val edgeCosY = cos(rotYRad).toFloat()
+                                val edgeDir = if (edgeSinY * edgeCosY >= 0f) -1f else 1f
+                                cameraDistance = 16f * density
+                                rotationY = totalRotY
+                                rotationX = currentTotalRotX()
+                                scaleX = layerScale
+                                scaleY = layerScale
+                                translationX = edgeDir * frac * maxThicknessDp.toPx() * edgeVis
+                                alpha = ((edgeVis - 0.025f) / 0.11f).coerceIn(0f, 1f)
+                                shape = StandardCardShape
+                                clip = true
+                            }
                         }
-                        .drawBehind {
-                            val edgeVis = currentEdgeVisibility()
-                            val midSpecular = (1f - abs(frac - 0.35f) * 2.4f).coerceIn(0f, 1f) * 0.18f * edgeVis
-                            fun shade(c: Color): Color = Color(
-                                red = (c.red * depthShade + bevelHighlight.red * midSpecular).coerceIn(0f, 1f),
-                                green = (c.green * depthShade + bevelHighlight.green * midSpecular).coerceIn(0f, 1f),
-                                blue = (c.blue * depthShade + bevelHighlight.blue * midSpecular).coerceIn(0f, 1f),
+                        .drawWithCache {
+                            fun shadeBase(c: Color): Color = Color(
+                                red = (c.red * depthShade).coerceIn(0f, 1f),
+                                green = (c.green * depthShade).coerceIn(0f, 1f),
+                                blue = (c.blue * depthShade).coerceIn(0f, 1f),
                                 alpha = 1f
                             )
-                            val shadedBottom = shade(edgeBottomBase)
-                            drawRect(
-                                brush = Brush.verticalGradient(
-                                    colorStops = arrayOf(
-                                        0.00f to shade(edgeTopBase),
-                                        0.42f to shade(bevelHighlight),
-                                        0.78f to shadedBottom,
-                                        1.00f to shadedBottom
-                                    )
+                            val baseBottom = shadeBase(edgeBottomBase)
+                            val baseEdgeBrush = Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.00f to shadeBase(edgeTopBase),
+                                    0.38f to shadeBase(bevelHighlight),
+                                    0.78f to baseBottom,
+                                    1.00f to baseBottom
                                 )
                             )
+                            val specBrush = Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.00f to Color.White.copy(alpha = 0.18f),
+                                    0.36f to Color.White.copy(alpha = 0.62f),
+                                    0.72f to Color.Transparent,
+                                    1.00f to Color.Transparent
+                                )
+                            )
+                            onDrawBehind {
+                                val edgeVis = currentEdgeVisibility()
+                                if (edgeVis <= 0.025f) return@onDrawBehind
+                                drawRect(brush = baseEdgeBrush)
+                                val specAlpha = (midProfile * (0.14f + 0.28f * edgeVis)).coerceIn(0f, 0.42f)
+                                if (specAlpha > 0.005f) {
+                                    drawRect(brush = specBrush, alpha = specAlpha)
+                                }
+                            }
                         }
                 )
             }
@@ -623,6 +607,13 @@ fun CardFaceSurface(
     dimAmountProvider: (() -> Float)? = null
 ) {
     val palette = remember(preset) { presetPalette(preset) }
+    val surfacePalette = remember(artBitmap, palette) {
+        artBitmap?.let(::extractMonetBackPalette) ?: palette
+    }
+    val surfaceLuma = remember(surfacePalette) {
+        (0.2126f * surfacePalette.top.red + 0.7152f * surfacePalette.top.green + 0.0722f * surfacePalette.top.blue +
+            0.2126f * surfacePalette.bottom.red + 0.7152f * surfacePalette.bottom.green + 0.0722f * surfacePalette.bottom.blue) * 0.5f
+    }
     val bankIconRes = remember(issuer) { resolveBankIconRes(issuer) }
     val networkIconRes = remember(name, issuer, cardNumber, network) {
         resolveCardNetworkRes(name = name, issuer = issuer, cardNumber = cardNumber, network = network)
@@ -633,14 +624,13 @@ fun CardFaceSurface(
     val tailDisplay = remember(numberPreview) { formatCardFrontTail(numberPreview) }
     val resolvedTiltX = tiltXProvider ?: { tiltX }
     val resolvedTiltY = tiltYProvider ?: { tiltY }
-    val resolvedDynamicLighting = dynamicLightingProvider ?: { enableDynamicLighting }
     val resolvedFrostedIntensity = frostedIntensityProvider ?: { frostedIntensity }
     val resolvedDimAmount = dimAmountProvider ?: { dimAmount }
 
     Surface(
         shape = StandardCardShape,
         color = Color.Transparent,
-        border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.22f)),
+        border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.11f)),
         shadowElevation = elevation,
         modifier = modifier
             .fillMaxWidth()
@@ -648,8 +638,7 @@ fun CardFaceSurface(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (artBitmap != null) {
-                // 当已匹配/上传真实卡面图片（如 aircards.org / cardfacedb.com / AI 生成图）时，
-                // 图片本身已包含银行与卡组织元素，直接纯净展示原图，并叠加极细腻的磨砂微颗粒提升实体质感
+                // 当已匹配/上传真实卡面图片时，纯净展示原图并叠加细腻胶片微颗粒与 GPU 物理清漆光影
                 Image(
                     bitmap = artBitmap,
                     contentDescription = name,
@@ -657,47 +646,17 @@ fun CardFaceSurface(
                     filterQuality = FilterQuality.Medium,
                     modifier = Modifier.fillMaxSize()
                 )
-                if (frostedIntensityProvider != null || frostedIntensity > 0.01f) {
-                    CardFilmGrainOverlay(
-                        alphaProvider = {
-                            val f = resolvedFrostedIntensity()
-                            if (f > 0.01f) (0.028f + f * 0.032f).coerceAtMost(0.065f) else 0f
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    CardFrostedSheenOverlay(
-                        intensity = frostedIntensity,
-                        tiltX = tiltX,
-                        intensityProvider = resolvedFrostedIntensity,
-                        tiltXProvider = resolvedTiltX,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-                if (dimAmountProvider != null || dimAmount > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .drawBehind {
-                                val d = resolvedDimAmount().coerceIn(0f, 0.55f)
-                                if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
-                            }
-                    )
-                }
+                CardFilmGrainOverlay(
+                    alphaProvider = {
+                        val f = resolvedFrostedIntensity().coerceAtLeast(0.22f)
+                        (0.024f + f * 0.028f).coerceAtMost(0.058f)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
             } else {
                 // 兜底卡面设计：未获取到卡面图片时展示哑光卡面 + 细腻胶片颗粒 + 银行 SVG + 尾号 + 卡种 + 卡组织标
                 CardMatteBackground(palette = palette)
                 CardFilmGrainOverlay(alpha = 0.042f, modifier = Modifier.fillMaxSize())
-
-                if (dimAmountProvider != null || dimAmount > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .drawBehind {
-                                val d = resolvedDimAmount().coerceIn(0f, 0.55f)
-                                if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
-                            }
-                    )
-                }
 
                 Column(
                     modifier = Modifier
@@ -808,17 +767,25 @@ fun CardFaceSurface(
                 }
             }
 
-            CardSpecularGlareOverlay(
-                tiltX = tiltX,
-                tiltY = tiltY,
+            CardPhysicalLightOverlay(
                 isCustomArt = artBitmap != null,
+                surfaceLuma = surfaceLuma,
                 tiltXProvider = resolvedTiltX,
                 tiltYProvider = resolvedTiltY,
-                activeProvider = {
-                    resolvedDynamicLighting() || abs(resolvedTiltX()) > 0.01f || abs(resolvedTiltY()) > 0.01f
-                },
+                frostedIntensityProvider = resolvedFrostedIntensity,
                 modifier = Modifier.fillMaxSize()
             )
+
+            if (dimAmountProvider != null || dimAmount > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawBehind {
+                            val d = resolvedDimAmount().coerceIn(0f, 0.55f)
+                            if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
+                        }
+                )
+            }
         }
     }
 }
@@ -868,6 +835,10 @@ fun CardFaceBackSurface(
     val palette = remember(artBitmap, preset) {
         artBitmap?.let(::extractMonetBackPalette) ?: presetPalette(preset)
     }
+    val surfaceLuma = remember(palette) {
+        (0.2126f * palette.top.red + 0.7152f * palette.top.green + 0.0722f * palette.top.blue +
+            0.2126f * palette.bottom.red + 0.7152f * palette.bottom.green + 0.0722f * palette.bottom.blue) * 0.5f
+    }
     val fgColor = palette.onSurface
     val bankIconRes = remember(issuer) { resolveBankIconRes(issuer) }
     val networkKind = remember(name, issuer, cardNumber, network) {
@@ -892,7 +863,7 @@ fun CardFaceBackSurface(
     Surface(
         shape = StandardCardShape,
         color = Color.Transparent,
-        border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.22f)),
+        border = BorderStroke(0.75.dp, fgColor.copy(alpha = 0.12f)),
         shadowElevation = elevation,
         modifier = modifier
             .fillMaxWidth()
@@ -901,27 +872,9 @@ fun CardFaceBackSurface(
         Box(modifier = Modifier.fillMaxSize()) {
             CardMatteBackground(palette = palette)
             CardFilmGrainOverlay(
-                alphaProvider = { (0.052f + resolvedFrostedIntensity() * 0.030f).coerceAtMost(0.085f) },
+                alphaProvider = { (0.048f + resolvedFrostedIntensity() * 0.028f).coerceAtMost(0.080f) },
                 modifier = Modifier.fillMaxSize()
             )
-            CardFrostedSheenOverlay(
-                intensity = frostedIntensity,
-                tiltX = tiltX,
-                intensityProvider = resolvedFrostedIntensity,
-                tiltXProvider = resolvedTiltX,
-                modifier = Modifier.fillMaxSize()
-            )
-
-            if (dimAmountProvider != null || dimAmount > 0f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .drawBehind {
-                            val d = resolvedDimAmount().coerceIn(0f, 0.55f)
-                            if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
-                        }
-                )
-            }
 
             Column(
                 modifier = Modifier.fillMaxSize(),
@@ -1141,164 +1094,50 @@ fun CardFaceBackSurface(
                 }
             }
 
-            CardSpecularGlareOverlay(
-                tiltX = tiltX,
-                tiltY = tiltY,
+            CardPhysicalLightOverlay(
                 isCustomArt = false,
+                surfaceLuma = surfaceLuma,
                 tiltXProvider = resolvedTiltX,
                 tiltYProvider = resolvedTiltY,
-                activeProvider = {
-                    resolvedDynamicLighting() || abs(resolvedTiltX()) > 0.01f || abs(resolvedTiltY()) > 0.01f
-                },
+                frostedIntensityProvider = resolvedFrostedIntensity,
                 modifier = Modifier.fillMaxSize()
             )
-        }
-    }
-}
 
-/**
- * 实体卡面柔光磨砂（Frosted Matte / Satin）漫反射层：
- * 在翻转或倾斜时呈现细腻宽幅的丝绒漫反射高光与微弱边棱反光，赋予实体磨砂 PVC/金属质感。
- */
-@Composable
-private fun CardFrostedSheenOverlay(
-    intensity: Float,
-    tiltX: Float,
-    modifier: Modifier = Modifier,
-    intensityProvider: (() -> Float)? = null,
-    tiltXProvider: (() -> Float)? = null
-) {
-    Canvas(modifier = modifier) {
-        val alpha = (intensityProvider?.invoke() ?: intensity).coerceIn(0f, 1f)
-        if (alpha <= 0.01f) return@Canvas
-        val curTiltX = tiltXProvider?.invoke() ?: tiltX
-        val w = size.width
-        val h = size.height
-        val shift = curTiltX * w * 0.42f
-        // 宽幅柔和磨砂漫反射带
-        drawRect(
-            brush = Brush.linearGradient(
-                colorStops = arrayOf(
-                    0.00f to Color.White.copy(alpha = 0.03f * alpha),
-                    0.35f to Color.White.copy(alpha = 0.13f * alpha),
-                    0.52f to Color(0xFFF1F5F9).copy(alpha = 0.18f * alpha),
-                    0.72f to Color.White.copy(alpha = 0.05f * alpha),
-                    1.00f to Color.Black.copy(alpha = 0.06f * alpha)
-                ),
-                start = Offset(-w * 0.15f + shift, 0f),
-                end = Offset(w * 1.15f + shift, h)
-            )
-        )
-        // 顶部柔和磨砂倒角高光细线
-        drawLine(
-            brush = Brush.horizontalGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = 0.06f),
-                    Color.White.copy(alpha = 0.28f * alpha),
-                    Color.White.copy(alpha = 0.06f)
+            if (dimAmountProvider != null || dimAmount > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawBehind {
+                            val d = resolvedDimAmount().coerceIn(0f, 0.55f)
+                            if (d > 0.002f) drawRect(Color.Black.copy(alpha = d))
+                        }
                 )
-            ),
-            start = Offset(0f, 1.dp.toPx()),
-            end = Offset(w, 1.dp.toPx()),
-            strokeWidth = 1.dp.toPx()
-        )
-    }
-}
-
-/**
- * 随陀螺仪/重力倾斜角度实时追踪的卡面柔光扫光与微光边缘高光（Apple Wallet 风格物理视差光影）。
- */
-@Composable
-private fun CardSpecularGlareOverlay(
-    tiltX: Float,
-    tiltY: Float,
-    isCustomArt: Boolean,
-    modifier: Modifier = Modifier,
-    tiltXProvider: (() -> Float)? = null,
-    tiltYProvider: (() -> Float)? = null,
-    activeProvider: (() -> Boolean)? = null
-) {
-    androidx.compose.foundation.layout.Box(
-        modifier = modifier.drawWithCache {
-            val cornerPx = 16.dp.toPx()
-            val cornerRadius = CornerRadius(cornerPx, cornerPx)
-            val rimStroke = Stroke(width = 1.1.dp.toPx())
-            val chromaStroke = Stroke(width = 1.6.dp.toPx())
-            onDrawBehind {
-                if (activeProvider != null && !activeProvider()) return@onDrawBehind
-                val curTiltX = tiltXProvider?.invoke() ?: tiltX
-                val curTiltY = tiltYProvider?.invoke() ?: tiltY
-                val w = size.width
-                val h = size.height
-                val tiltMag = hypot(curTiltX, curTiltY).coerceIn(0f, 1.2f)
-
-                // 1. 主斜向漫反射扫光带：随 tiltX / tiltY 平移并轻微旋偏
-                val cx = w * (0.5f + curTiltX * 0.62f)
-                val cy = h * (0.5f + curTiltY * 0.48f)
-                val angleRad = (0.58 + curTiltX * 0.28).toFloat() // 约 33° ± 16°
-                val halfSpan = maxOf(w, h) * 0.56f
-                val dx = cos(angleRad) * halfSpan
-                val dy = sin(angleRad) * halfSpan
-
-                val peakAlpha = if (isCustomArt) {
-                    (0.09f + 0.13f * tiltMag).coerceAtMost(0.22f)
-                } else {
-                    (0.10f + 0.15f * tiltMag).coerceAtMost(0.25f)
-                }
-                val midAlpha = peakAlpha * 0.35f
-
-                drawRect(
-                    brush = Brush.linearGradient(
-                        colorStops = arrayOf(
-                            0.00f to Color.Transparent,
-                            0.34f to Color.White.copy(alpha = midAlpha),
-                            0.50f to Color.White.copy(alpha = peakAlpha),
-                            0.66f to Color.White.copy(alpha = midAlpha),
-                            1.00f to Color.Transparent
-                        ),
-                        start = Offset(cx - dx, cy - dy),
-                        end = Offset(cx + dx, cy + dy)
-                    )
-                )
-
-                // 2. 卡片边缘金属/哑光切角追光（高光点随入射角沿边框滑动）
-                val rimStart = Offset(w * (0.5f - curTiltX * 0.55f), h * (0.5f - curTiltY * 0.55f))
-                val rimEnd = Offset(w * (0.5f + curTiltX * 0.55f), h * (0.5f + curTiltY * 0.55f))
-                val rimAlpha = (0.14f + 0.22f * tiltMag).coerceAtMost(0.36f)
-                drawRoundRect(
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = rimAlpha),
-                            Color.White.copy(alpha = 0.04f),
-                            Color.White.copy(alpha = rimAlpha * 0.55f)
-                        ),
-                        start = rimStart,
-                        end = rimEnd
-                    ),
-                    cornerRadius = cornerRadius,
-                    style = rimStroke
-                )
-
-                // 3. 借鉴 shader.se 光学镜头的极轻微边缘色散（仅在大倾角晃动时浮现，克制不花哨）
-                if (tiltMag > 0.16f) {
-                    val chromaAlpha = ((tiltMag - 0.16f) * 0.26f).coerceAtMost(0.22f)
-                    drawRoundRect(
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                Color(0xFF38BDF8).copy(alpha = chromaAlpha),
-                                Color.Transparent,
-                                Color(0xFFF472B6).copy(alpha = chromaAlpha)
-                            ),
-                            start = rimStart,
-                            end = rimEnd
-                        ),
-                        cornerRadius = cornerRadius,
-                        style = chromaStroke
-                    )
-                }
             }
         }
-    )
+    }
+}
+
+/**
+ * 将单位水平线性渐变 `[0, 0] -> [1, 0]` 通过缓存 [Matrix] 正交相似变换映射到 `(x0, y0) -> (x1, y1)`，
+ * 在 120Hz 全息追光绘制中实现 0 对象分配。
+ */
+private fun updateUnitGradientMatrix(
+    shader: LinearGradient,
+    matrix: Matrix,
+    x0: Float,
+    y0: Float,
+    x1: Float,
+    y1: Float
+) {
+    val dx = x1 - x0
+    val dy = y1 - y0
+    val len = hypot(dx, dy).coerceAtLeast(1e-3f)
+    val deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+    matrix.reset()
+    matrix.postScale(len, len)
+    matrix.postRotate(deg)
+    matrix.postTranslate(x0, y0)
+    shader.setLocalMatrix(matrix)
 }
 
 /**
@@ -1383,6 +1222,39 @@ private fun MasterCardPearlHologram(
                 radius = radius * 1.15f
             )
 
+            val foilShader = LinearGradient(
+                0f, 0f, 1f, 0f,
+                intArrayOf(
+                    Color(0xFFD8DEE8).toArgb(),
+                    Color(0xFFF8FAFC).toArgb(),
+                    Color(0xFFA8B3C2).toArgb(),
+                    Color(0xFFE9EEF5).toArgb(),
+                    Color(0xFFBAC5D4).toArgb()
+                ),
+                floatArrayOf(0.00f, 0.28f, 0.52f, 0.78f, 1.00f),
+                Shader.TileMode.CLAMP
+            )
+            val foilMatrix = Matrix()
+            val foilBrush = ShaderBrush(foilShader)
+
+            val holoShader = LinearGradient(
+                0f, 0f, 1f, 0f,
+                intArrayOf(
+                    Color.Transparent.toArgb(),
+                    Color(0xFF38BDF8).copy(alpha = 0.88f).toArgb(),
+                    Color(0xFFA78BFA).copy(alpha = 0.90f).toArgb(),
+                    Color(0xFFF472B6).copy(alpha = 0.85f).toArgb(),
+                    Color.White.toArgb(),
+                    Color(0xFFFDE047).copy(alpha = 0.84f).toArgb(),
+                    Color(0xFF34D399).copy(alpha = 0.80f).toArgb(),
+                    Color.Transparent.toArgb()
+                ),
+                floatArrayOf(0.00f, 0.18f, 0.34f, 0.48f, 0.58f, 0.72f, 0.86f, 1.00f),
+                Shader.TileMode.CLAMP
+            )
+            val holoMatrix = Matrix()
+            val holoBrush = ShaderBrush(holoShader)
+
             onDrawBehind {
                 val tiltX = tiltXProvider()
                 val tiltY = tiltYProvider()
@@ -1391,20 +1263,14 @@ private fun MasterCardPearlHologram(
                 val shiftY = tiltY * h * 0.40f
                 val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
 
+                updateUnitGradientMatrix(
+                    foilShader, foilMatrix,
+                    -shiftX * 0.5f, -shiftY * 0.5f,
+                    w + shiftX * 0.5f, h + shiftY * 0.5f
+                )
+
                 clipPath(unionPath) {
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color(0xFFD8DEE8),
-                                0.28f to Color(0xFFF8FAFC),
-                                0.52f to Color(0xFFA8B3C2),
-                                0.78f to Color(0xFFE9EEF5),
-                                1.00f to Color(0xFFBAC5D4)
-                            ),
-                            start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
-                            end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
-                        )
-                    )
+                    drawRect(brush = foilBrush)
 
                     fun drawGlobeGraticule(center: Offset, clipGlobe: Path, globeBrush: Brush, land: Path) {
                         clipPath(clipGlobe) {
@@ -1431,32 +1297,22 @@ private fun MasterCardPearlHologram(
                     drawGlobeGraticule(rightCenter, rightPath, rightGlobeBrush, rightLand)
 
                     val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
-                        (0.28f + 0.38f * tiltMag).coerceAtMost(0.68f)
+                        (0.32f + 0.42f * tiltMag).coerceAtMost(0.76f)
                     } else {
-                        0.22f
+                        0.28f
                     }
                     val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
                     val angle = (0.55 + tiltX * 0.45).toFloat()
                     val span = w * 0.88f
                     val dx = cos(angle) * span
                     val dy = sin(angle) * span
-
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color.Transparent,
-                                0.18f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.85f),
-                                0.34f to Color(0xFFA78BFA).copy(alpha = holoAlpha * 0.88f),
-                                0.48f to Color(0xFFF472B6).copy(alpha = holoAlpha * 0.82f),
-                                0.58f to Color.White.copy(alpha = (holoAlpha * 1.18f).coerceAtMost(0.88f)),
-                                0.72f to Color(0xFFFDE047).copy(alpha = holoAlpha * 0.80f),
-                                0.86f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.76f),
-                                1.00f to Color.Transparent
-                            ),
-                            start = Offset(bandCenter.x - dx, bandCenter.y - dy),
-                            end = Offset(bandCenter.x + dx, bandCenter.y + dy)
-                        )
+                    updateUnitGradientMatrix(
+                        holoShader, holoMatrix,
+                        bandCenter.x - dx, bandCenter.y - dy,
+                        bandCenter.x + dx, bandCenter.y + dy
                     )
+
+                    drawRect(brush = holoBrush, alpha = holoAlpha)
                 }
 
                 drawPath(unionPath, color = Color.White.copy(alpha = 0.65f), style = rimStroke)
@@ -1514,6 +1370,38 @@ private fun UnionPayPearlHologram(
             val roofHighlight = Color(0xFFFFFBEB).copy(alpha = 0.58f)
             val pillarColor = Color(0xFF5C4212).copy(alpha = 0.46f)
 
+            val foilShader = LinearGradient(
+                0f, 0f, 1f, 0f,
+                intArrayOf(
+                    Color(0xFFE7D7A8).toArgb(),
+                    Color(0xFFFBF3D5).toArgb(),
+                    Color(0xFFCBB274).toArgb(),
+                    Color(0xFFF3E6BC).toArgb(),
+                    Color(0xFFBFA25E).toArgb()
+                ),
+                floatArrayOf(0.00f, 0.26f, 0.50f, 0.76f, 1.00f),
+                Shader.TileMode.CLAMP
+            )
+            val foilMatrix = Matrix()
+            val foilBrush = ShaderBrush(foilShader)
+
+            val holoShader = LinearGradient(
+                0f, 0f, 1f, 0f,
+                intArrayOf(
+                    Color.Transparent.toArgb(),
+                    Color(0xFFF59E0B).copy(alpha = 0.78f).toArgb(),
+                    Color(0xFFFB7185).copy(alpha = 0.74f).toArgb(),
+                    Color(0xFFFFFBEB).toArgb(),
+                    Color(0xFF34D399).copy(alpha = 0.78f).toArgb(),
+                    Color(0xFF38BDF8).copy(alpha = 0.74f).toArgb(),
+                    Color.Transparent.toArgb()
+                ),
+                floatArrayOf(0.00f, 0.20f, 0.36f, 0.50f, 0.66f, 0.82f, 1.00f),
+                Shader.TileMode.CLAMP
+            )
+            val holoMatrix = Matrix()
+            val holoBrush = ShaderBrush(holoShader)
+
             onDrawBehind {
                 val tiltX = tiltXProvider()
                 val tiltY = tiltYProvider()
@@ -1522,20 +1410,14 @@ private fun UnionPayPearlHologram(
                 val shiftY = tiltY * h * 0.40f
                 val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
 
+                updateUnitGradientMatrix(
+                    foilShader, foilMatrix,
+                    -shiftX * 0.5f, -shiftY * 0.5f,
+                    w + shiftX * 0.5f, h + shiftY * 0.5f
+                )
+
                 clipPath(foilPath) {
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color(0xFFE7D7A8),
-                                0.26f to Color(0xFFFBF3D5),
-                                0.50f to Color(0xFFCBB274),
-                                0.76f to Color(0xFFF3E6BC),
-                                1.00f to Color(0xFFBFA25E)
-                            ),
-                            start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
-                            end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
-                        )
-                    )
+                    drawRect(brush = foilBrush)
 
                     for (i in 1..6) {
                         val y = h * (i / 7f)
@@ -1570,31 +1452,22 @@ private fun UnionPayPearlHologram(
                     drawRoundRect(roofFill.copy(alpha = 0.54f), Offset(cx - w * 0.38f, h * 0.85f), Size(w * 0.76f, h * 0.055f), baseCorner)
 
                     val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
-                        (0.26f + 0.38f * tiltMag).coerceAtMost(0.66f)
+                        (0.30f + 0.42f * tiltMag).coerceAtMost(0.74f)
                     } else {
-                        0.20f
+                        0.26f
                     }
                     val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
                     val angle = (0.52 + tiltX * 0.42).toFloat()
                     val span = w * 0.86f
                     val dx = cos(angle) * span
                     val dy = sin(angle) * span
-
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color.Transparent,
-                                0.20f to Color(0xFFF59E0B).copy(alpha = holoAlpha * 0.72f),
-                                0.36f to Color(0xFFFB7185).copy(alpha = holoAlpha * 0.68f),
-                                0.50f to Color(0xFFFFFBEB).copy(alpha = (holoAlpha * 1.22f).coerceAtMost(0.88f)),
-                                0.66f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.74f),
-                                0.82f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.68f),
-                                1.00f to Color.Transparent
-                            ),
-                            start = Offset(bandCenter.x - dx, bandCenter.y - dy),
-                            end = Offset(bandCenter.x + dx, bandCenter.y + dy)
-                        )
+                    updateUnitGradientMatrix(
+                        holoShader, holoMatrix,
+                        bandCenter.x - dx, bandCenter.y - dy,
+                        bandCenter.x + dx, bandCenter.y + dy
                     )
+
+                    drawRect(brush = holoBrush, alpha = holoAlpha)
                 }
 
                 drawRoundRect(
@@ -1645,6 +1518,37 @@ private fun VisaPearlHologram(
             val doveOutline = Color.White.copy(alpha = 0.72f)
             val featherColor = Color.White.copy(alpha = 0.55f)
 
+            val foilShader = LinearGradient(
+                0f, 0f, 1f, 0f,
+                intArrayOf(
+                    Color(0xFFD5DCE6).toArgb(),
+                    Color(0xFFF8FAFC).toArgb(),
+                    Color(0xFFA2AEBF).toArgb(),
+                    Color(0xFFE9EFF6).toArgb(),
+                    Color(0xFFB7C2D1).toArgb()
+                ),
+                floatArrayOf(0.00f, 0.30f, 0.55f, 0.82f, 1.00f),
+                Shader.TileMode.CLAMP
+            )
+            val foilMatrix = Matrix()
+            val foilBrush = ShaderBrush(foilShader)
+
+            val holoShader = LinearGradient(
+                0f, 0f, 1f, 0f,
+                intArrayOf(
+                    Color.Transparent.toArgb(),
+                    Color(0xFF38BDF8).copy(alpha = 0.86f).toArgb(),
+                    Color(0xFFA78BFA).copy(alpha = 0.84f).toArgb(),
+                    Color.White.toArgb(),
+                    Color(0xFF34D399).copy(alpha = 0.78f).toArgb(),
+                    Color.Transparent.toArgb()
+                ),
+                floatArrayOf(0.00f, 0.22f, 0.40f, 0.54f, 0.72f, 1.00f),
+                Shader.TileMode.CLAMP
+            )
+            val holoMatrix = Matrix()
+            val holoBrush = ShaderBrush(holoShader)
+
             onDrawBehind {
                 val tiltX = tiltXProvider()
                 val tiltY = tiltYProvider()
@@ -1653,20 +1557,14 @@ private fun VisaPearlHologram(
                 val shiftY = tiltY * h * 0.40f
                 val tiltMag = hypot(tiltX, tiltY).coerceIn(0f, 1.2f)
 
+                updateUnitGradientMatrix(
+                    foilShader, foilMatrix,
+                    -shiftX * 0.5f, -shiftY * 0.5f,
+                    w + shiftX * 0.5f, h + shiftY * 0.5f
+                )
+
                 clipPath(foilPath) {
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color(0xFFD5DCE6),
-                                0.30f to Color(0xFFF8FAFC),
-                                0.55f to Color(0xFFA2AEBF),
-                                0.82f to Color(0xFFE9EFF6),
-                                1.00f to Color(0xFFB7C2D1)
-                            ),
-                            start = Offset(-shiftX * 0.5f, -shiftY * 0.5f),
-                            end = Offset(w + shiftX * 0.5f, h + shiftY * 0.5f)
-                        )
-                    )
+                    drawRect(brush = foilBrush)
 
                     for (i in 1..5) {
                         val y = h * (i / 6f)
@@ -1680,30 +1578,22 @@ private fun VisaPearlHologram(
                     drawLine(featherColor, Offset(w * 0.38f, h * 0.32f), Offset(w * 0.52f, h * 0.46f), strokeWidth = featherWidth)
 
                     val holoAlpha = if (enableDynamicLighting || tiltMag > 0.02f) {
-                        (0.26f + 0.38f * tiltMag).coerceAtMost(0.66f)
+                        (0.30f + 0.42f * tiltMag).coerceAtMost(0.74f)
                     } else {
-                        0.20f
+                        0.26f
                     }
                     val bandCenter = Offset(w * 0.5f + shiftX * 1.15f, h * 0.5f + shiftY * 0.9f)
                     val angle = (0.55 + tiltX * 0.45).toFloat()
                     val span = w * 0.86f
                     val dx = cos(angle) * span
                     val dy = sin(angle) * span
-
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colorStops = arrayOf(
-                                0.00f to Color.Transparent,
-                                0.22f to Color(0xFF38BDF8).copy(alpha = holoAlpha * 0.82f),
-                                0.40f to Color(0xFFA78BFA).copy(alpha = holoAlpha * 0.80f),
-                                0.54f to Color.White.copy(alpha = (holoAlpha * 1.18f).coerceAtMost(0.86f)),
-                                0.72f to Color(0xFF34D399).copy(alpha = holoAlpha * 0.74f),
-                                1.00f to Color.Transparent
-                            ),
-                            start = Offset(bandCenter.x - dx, bandCenter.y - dy),
-                            end = Offset(bandCenter.x + dx, bandCenter.y + dy)
-                        )
+                    updateUnitGradientMatrix(
+                        holoShader, holoMatrix,
+                        bandCenter.x - dx, bandCenter.y - dy,
+                        bandCenter.x + dx, bandCenter.y + dy
                     )
+
+                    drawRect(brush = holoBrush, alpha = holoAlpha)
                 }
 
                 drawRoundRect(

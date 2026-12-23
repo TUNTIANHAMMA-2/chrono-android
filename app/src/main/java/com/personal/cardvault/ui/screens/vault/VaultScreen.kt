@@ -66,7 +66,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -100,8 +104,9 @@ import com.personal.cardvault.ui.components.FlippableCardFace
 import com.personal.cardvault.ui.components.NavTab
 import com.personal.cardvault.ui.components.STANDARD_CARD_ASPECT_RATIO
 import com.personal.cardvault.ui.components.SensitiveFieldRow
-import com.personal.cardvault.ui.components.StudioSpotlightBackground
+import com.personal.cardvault.ui.components.cardPhysicalDropShadow
 import com.personal.cardvault.ui.components.cardSpotlightAccentColor
+import com.personal.cardvault.ui.components.rememberCardTiltState
 import com.personal.cardvault.ui.theme.tnum
 import com.personal.cardvault.ui.theme.CardVaultTheme
 
@@ -377,6 +382,7 @@ fun VaultScreen(
                         when (layoutMode) {
                             VaultCardLayoutMode.WALLET_STACK -> VaultWalletStackContent(
                                 cards = cards,
+                                enableMotionEffects = enableMotionEffects,
                                 onCardClick = onCardClick,
                                 onReorderCards = onReorderCards
                             )
@@ -393,6 +399,7 @@ fun VaultScreen(
                             )
                             VaultCardLayoutMode.GOOGLE_WALLET -> VaultGoogleWalletContent(
                                 cards = cards,
+                                enableMotionEffects = enableMotionEffects,
                                 onCardClick = onCardClick
                             )
                         }
@@ -556,6 +563,7 @@ fun VaultScreen(
 @Composable
 private fun VaultWalletStackContent(
     cards: List<CardItemUiModel>,
+    enableMotionEffects: Boolean = true,
     onCardClick: (Int) -> Unit,
     onReorderCards: ((List<Int>) -> Unit)? = null
 ) {
@@ -563,6 +571,7 @@ private fun VaultWalletStackContent(
     var draggingCardId by remember { mutableStateOf<Int?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val latestOnReorder by rememberUpdatedState(onReorderCards)
+    val stackTilt by rememberCardTiltState(enabled = enableMotionEffects)
 
     val isInfinite = orderedCards.size > 1
     val virtualCount = if (isInfinite) 10_000 else orderedCards.size
@@ -720,6 +729,9 @@ private fun VaultWalletStackContent(
                 }
 
                 val cardShape = com.personal.cardvault.ui.components.StandardCardShape
+                val cardShadowTint = remember(card.artBitmap, card.preset) {
+                    cardSpotlightAccentColor(card.artBitmap, card.preset)
+                }
                 val cardInteractionSource = remember(card.id, virtualIndex) { MutableInteractionSource() }
                 val cardClickModifier = remember(card.id, draggingCardId == null, cardInteractionSource) {
                     Modifier.clickable(
@@ -729,14 +741,26 @@ private fun VaultWalletStackContent(
                     ) { onCardClick(card.id) }
                 }
 
+                fun currentDelta(): Float = virtualIndex - focusPos
+                fun currentFocusStrength(): Float = (1f - currentDelta().absoluteValue).coerceIn(0f, 1f)
+                fun currentStackLightX(): Float {
+                    val gyroX = if (enableMotionEffects) stackTilt.roll * 0.85f else 0f
+                    val scrollParallaxX = (-currentDelta() * 0.18f).coerceIn(-0.45f, 0.45f)
+                    return (gyroX + scrollParallaxX).coerceIn(-1.1f, 1.1f)
+                }
+                fun currentStackLightY(): Float {
+                    val gyroY = if (enableMotionEffects) stackTilt.pitch * 0.85f else 0f
+                    val scrollParallaxY = (currentDelta() * 0.34f).coerceIn(-0.72f, 0.72f)
+                    return (gyroY + scrollParallaxY).coerceIn(-1.0f, 1.0f)
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .zIndex(cardZIndex)
                         .graphicsLayer {
-                            val delta = virtualIndex - focusPos
-                            val absDelta = delta.absoluteValue
-                            val focusStrength = (1f - absDelta).coerceIn(0f, 1f)
+                            val delta = currentDelta()
+                            val focusStrength = currentFocusStrength()
                             val pushOffsetY = when {
                                 orderedCards.size <= 1 -> 0f
                                 delta > 0f -> smoothStep(delta) * (overlapPx + extraGapPx)
@@ -744,20 +768,59 @@ private fun VaultWalletStackContent(
                                 else -> 0f
                             }
                             val cardScale = if (isDragging) 1.04f else lerp(0.965f, 1.02f, focusStrength)
-                            val cardElevationDp = if (isDragging) {
-                                24f
+                            // 非焦点叠放卡片走硬件原生阴影，焦点与拖拽卡片平滑交接给三层解析式莫奈柔和投影
+                            val hwShadowDp = if (isDragging) {
+                                0f
                             } else {
-                                kotlin.math.round(lerp(8f, 20f, focusStrength))
+                                lerp(12f, 0f, focusStrength)
                             }
                             translationY = if (isDragging) dragOffsetY else pushOffsetY
                             scaleX = cardScale
                             scaleY = cardScale
-                            shadowElevation = cardElevationDp.dp.toPx()
+                            shadowElevation = hwShadowDp.dp.toPx()
+                            ambientShadowColor = Color.Black.copy(alpha = 0.75f)
+                            spotShadowColor = Color.Black.copy(alpha = 0.90f)
                             shape = cardShape
                         }
+                        // 叠放层间顶边柔和接触环境光遮蔽（让下层压在上层卡片上的顶边具备真实层次分离感）
+                        .drawWithCache {
+                            val topLipHeight = 11.dp.toPx()
+                            val cornerPx = minOf(size.width, size.height) * 0.05f
+                            val topOcclusionBrush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.16f)
+                                ),
+                                startY = -topLipHeight,
+                                endY = cornerPx * 0.35f
+                            )
+                            onDrawBehind {
+                                val delta = currentDelta()
+                                val focusStrength = currentFocusStrength()
+                                val stackOverlapVis = (1f - focusStrength).coerceIn(0f, 1f)
+                                if (stackOverlapVis > 0.04f && delta < -0.15f) {
+                                    drawRoundRect(
+                                        brush = topOcclusionBrush,
+                                        topLeft = Offset(3.dp.toPx(), -topLipHeight),
+                                        size = Size(size.width - 6.dp.toPx(), topLipHeight + cornerPx),
+                                        cornerRadius = CornerRadius(cornerPx, cornerPx),
+                                        alpha = stackOverlapVis
+                                    )
+                                }
+                            }
+                        }
+                        .cardPhysicalDropShadow(
+                            elevation = 20.dp,
+                            tintColor = cardShadowTint,
+                            totalRotYProvider = { if (enableMotionEffects && currentFocusStrength() > 0.2f) stackTilt.roll * 5f * currentFocusStrength() else 0f },
+                            totalRotXProvider = { if (enableMotionEffects && currentFocusStrength() > 0.2f) -stackTilt.pitch * 4f * currentFocusStrength() else 0f },
+                            lightXProvider = ::currentStackLightX,
+                            lightYProvider = ::currentStackLightY,
+                            elevationScaleProvider = { if (isDragging) 1.18f else currentFocusStrength() }
+                        )
                         .then(dragModifier)
                 ) {
-                    // 无限循环 2D 平放正面展示，滑动吸附焦点完整展开，长按可上下拖动排序（禁用矩形水波纹避免拖动露出直角灰框）
+                    // 无限循环 2D 平放正面展示，滑动与倾斜实时联动影棚高光与莫奈投影，长按可上下拖动排序
                     CardFaceSurface(
                         name = card.name,
                         issuer = card.issuer,
@@ -768,11 +831,15 @@ private fun VaultWalletStackContent(
                         network = card.network,
                         cardType = card.cardType,
                         elevation = 0.dp,
-                        frostedIntensity = 0f,
+                        tiltXProvider = ::currentStackLightX,
+                        tiltYProvider = ::currentStackLightY,
+                        frostedIntensityProvider = {
+                            val focusStrength = currentFocusStrength()
+                            0.24f + 0.24f * focusStrength
+                        },
                         dimAmountProvider = {
                             if (isDragging) 0f else {
-                                val focusStrength = (1f - (virtualIndex - focusPos).absoluteValue).coerceIn(0f, 1f)
-                                (1f - focusStrength) * 0.13f
+                                (1f - currentFocusStrength()) * 0.14f
                             }
                         },
                         modifier = cardClickModifier
@@ -876,12 +943,12 @@ private fun VaultCarouselContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = 12.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(top = 8.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // 无限循环 3D 弧形横滑展廊：
-        // - 给每页留足四周 10dp/18dp 阴影与 3D 透视缓冲，彻底消除卡片投影被分页框裁切成直角灰框的问题
-        // - ±15° 内纯水平滑动由 HorizontalPager 切卡；其余任意倾角、任意起点滑动均触发 360° 阻尼翻转
+        // - 给每页留足充足柔和半影与 3D 透视缓冲，配合解析式边缘归零窗彻底消除阴影硬裁切
+        // - ±25° 内水平滑动由 HorizontalPager 切卡并联动卡片扫光；其余角度滑动触发 360° 阻尼翻转
         HorizontalPager(
             state = pagerState,
             contentPadding = PaddingValues(horizontal = 14.dp),
@@ -908,7 +975,7 @@ private fun VaultCarouselContent(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 18.dp)
+                    .padding(horizontal = 10.dp, vertical = 20.dp)
             ) {
                 FlippableCardFace(
                     name = card.name,
@@ -923,7 +990,7 @@ private fun VaultCarouselContent(
                     expiryDisplay = cardExpiry,
                     cvvDisplay = backCvv,
                     dimAmount = 0f,
-                    elevation = 12.dp,
+                    elevation = 18.dp,
                     dimAmountProvider = {
                         val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
                             .absoluteValue.coerceIn(0f, 1f)
@@ -932,7 +999,11 @@ private fun VaultCarouselContent(
                     elevationScaleProvider = {
                         val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
                             .absoluteValue.coerceIn(0f, 1f)
-                        (1f - pageOffset).let { it * it }
+                        (1f - pageOffset * 0.72f).coerceIn(0.28f, 1f)
+                    },
+                    externalTiltXProvider = {
+                        val signedOffset = (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                        (-signedOffset * 0.72f).coerceIn(-0.95f, 0.95f)
                     },
                     flipAxis = CardFlipAxis.HORIZONTAL,
                     flipEnabled = page == pagerState.currentPage,
@@ -941,7 +1012,7 @@ private fun VaultCarouselContent(
                     tapToFlip = true,
                     enablePeekHint = enableMotionEffects && page == pagerState.currentPage,
                     peekKey = pagerState.currentPage,
-                    // 完整移植原卡片详情页的陀螺仪/重力实时 3D 视差倾斜、镜面扫光、边缘色散与全息虹彩效果
+                    // 完整启用陀螺仪/重力实时 3D 视差倾斜、影棚软箱高光、倒角追光与三层莫奈投影
                     enableGyroTilt = enableMotionEffects && page == pagerState.currentPage,
                     modifier = Modifier
                         .graphicsLayer {
@@ -1140,6 +1211,7 @@ private fun VaultCarouselContent(
 @Composable
 private fun VaultGoogleWalletContent(
     cards: List<CardItemUiModel>,
+    enableMotionEffects: Boolean = true,
     onCardClick: (Int) -> Unit
 ) {
     val pagerState = rememberPagerState(pageCount = { cards.size })
@@ -1170,24 +1242,36 @@ private fun VaultGoogleWalletContent(
                         ""
                     }
 
-                    FlippableCardFace(
-                        name = card.name,
-                        issuer = card.issuer,
-                        numberPreview = card.numberPreview,
-                        preset = card.preset,
-                        artBitmap = card.artBitmap,
-                        cardNumber = card.number,
-                        expiryDisplay = cardExpiry,
-                        cvvDisplay = "•••",
-                        elevation = lerp(6f, 16f, 1f - pageOffset).dp,
-                        flipAxis = CardFlipAxis.VERTICAL,
-                        flipEnabled = page == pagerState.currentPage,
-                        onClick = { onCardClick(card.id) },
-                        modifier = Modifier.graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                        }
-                    )
+                    Box(modifier = Modifier.padding(vertical = 12.dp)) {
+                        FlippableCardFace(
+                            name = card.name,
+                            issuer = card.issuer,
+                            numberPreview = card.numberPreview,
+                            preset = card.preset,
+                            artBitmap = card.artBitmap,
+                            cardNumber = card.number,
+                            expiryDisplay = cardExpiry,
+                            cvvDisplay = "•••",
+                            elevation = 16.dp,
+                            elevationScaleProvider = {
+                                val po = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                    .absoluteValue.coerceIn(0f, 1f)
+                                lerp(0.45f, 1f, 1f - po)
+                            },
+                            externalTiltXProvider = {
+                                val signed = (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                                (-signed * 0.65f).coerceIn(-0.9f, 0.9f)
+                            },
+                            flipAxis = CardFlipAxis.VERTICAL,
+                            flipEnabled = page == pagerState.currentPage,
+                            enableGyroTilt = enableMotionEffects && page == pagerState.currentPage,
+                            onClick = { onCardClick(card.id) },
+                            modifier = Modifier.graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                            }
+                        )
+                    }
                 }
 
                 // 极简居中页码指示点
