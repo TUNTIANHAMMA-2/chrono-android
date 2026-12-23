@@ -978,7 +978,7 @@ private fun VaultCarouselContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp)
-                    .padding(top = 22.dp, bottom = 30.dp)
+                    .padding(top = 20.dp, bottom = 36.dp)
             ) {
                 FlippableCardFace(
                     name = card.name,
@@ -993,7 +993,7 @@ private fun VaultCarouselContent(
                     expiryDisplay = cardExpiry,
                     cvvDisplay = backCvv,
                     dimAmount = 0f,
-                    elevation = 16.dp,
+                    elevation = 18.dp,
                     dimAmountProvider = {
                         val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
                             .absoluteValue.coerceIn(0f, 1f)
@@ -1033,11 +1033,12 @@ private fun VaultCarouselContent(
             }
         }
 
-        // 页码指示器（紧随 Pager 充足底留白之后，整体视觉间距保持紧凑）
+        // 页码指示器（向上微收紧贴 36dp 柔和半影尾端，兼顾紧凑排版与完整无裁切投影画布）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 8.dp),
+                .offset(y = (-6).dp)
+                .padding(bottom = 2.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
