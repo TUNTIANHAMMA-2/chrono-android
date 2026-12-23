@@ -978,7 +978,7 @@ private fun VaultCarouselContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp)
-                    .padding(top = 20.dp, bottom = 36.dp)
+                    .padding(top = 20.dp, bottom = 42.dp)
             ) {
                 FlippableCardFace(
                     name = card.name,
@@ -1033,12 +1033,12 @@ private fun VaultCarouselContent(
             }
         }
 
-        // 页码指示器（向上微收紧贴 36dp 柔和半影尾端，兼顾紧凑排版与完整无裁切投影画布）
+        // 页码指示器（向上微收紧贴 42dp 柔和半影尾端，兼顾紧凑排版与完整无裁切投影画布）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .offset(y = (-6).dp)
-                .padding(bottom = 2.dp),
+                .offset(y = (-12).dp)
+                .padding(bottom = 0.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {

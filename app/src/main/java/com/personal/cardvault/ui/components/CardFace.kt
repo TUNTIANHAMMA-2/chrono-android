@@ -393,20 +393,10 @@ fun FlippableCardFace(
     }
 
     Box(
-        modifier = modifier
-            .then(gestureModifier)
-            .cardPhysicalDropShadow(
-                elevation = elevation,
-                tintColor = shadowTintColor,
-                totalRotYProvider = ::currentTotalRotY,
-                totalRotXProvider = ::currentTotalRotX,
-                lightXProvider = ::currentShadowRoll,
-                lightYProvider = ::currentShadowPitch,
-                elevationScaleProvider = elevationScaleProvider
-            )
+        modifier = modifier.then(gestureModifier)
     ) {
-        // 第一级正交舞台层：仅承载屏幕空间的俯仰倾角（rotationX）与翻转中段透视避让缩放（5.5% 呼吸内收），
-        // 与第二级纯 Y 轴翻转解耦，彻底消除 Sk3DView 中 rotationX * rotationY 在 90° 产生的对角剪刀差错位！
+        // 第一级正交舞台层：统一承载屏幕空间的俯仰倾角（rotationX）与翻转中段透视避让缩放（5.5% 呼吸内收），
+        // 让柔和投影层、8 层卡身切片与主卡面共享 100% 一致的 3D 透视矩阵！
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -419,6 +409,37 @@ fun FlippableCardFace(
                     scaleY = flipClearanceScale
                 }
         ) {
+            // 第 0 层：与卡片严格共享 3D 透视梯形的柔和三层底影（任意倾斜与翻转角度下四边严丝合缝，绝不在远端侧边错位露黑）
+            if (elevation.value > 0.2f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(STANDARD_CARD_ASPECT_RATIO)
+                        .graphicsLayer {
+                            val extScale = elevationScaleProvider?.invoke()?.coerceIn(0f, 1.15f) ?: 1f
+                            if (extScale <= 0.02f) {
+                                alpha = 0f
+                            } else {
+                                val yaw = currentTotalRotY()
+                                val cosY = cos(yaw * (PI / 180.0)).toFloat()
+                                val elevFactor = (elevation.value / 18f).coerceIn(0.40f, 1.20f)
+                                cameraDistance = 26f * density
+                                rotationY = yaw
+                                scaleX = 0.975f
+                                scaleY = 0.960f
+                                translationX = -currentShadowRoll() * 3.5.dp.toPx()
+                                translationY = (10.5.dp.toPx() * elevFactor) - currentShadowPitch() * 2.5.dp.toPx()
+                                alpha = ((0.22f + 0.78f * cosY * cosY) * extScale).coerceIn(0f, 1f)
+                            }
+                        }
+                        .cardLocalSoftShadow(
+                            elevation = elevation,
+                            tintColor = shadowTintColor,
+                            elevationScaleProvider = elevationScaleProvider
+                        )
+                )
+            }
+
             val maxThicknessDp = 2.8.dp
             // 真实中平面连续卡片厚度层（z ∈ [-T/2, +T/2]，8 层亚像素切片与主卡面共用完全相同的纯 Y 轴旋转角，绝不反向错位或 90° 跳变）
             if (flipEnabled || enableGyroTilt || externalYawDegProvider != null) {
@@ -431,38 +452,38 @@ fun FlippableCardFace(
                     val isLightCard = avgLuma > 0.45f
                     val edgeTopBase = if (isLightCard) {
                         Color(
-                            red = (edgePalette.top.red * 0.86f + 0.10f).coerceIn(0f, 1f),
-                            green = (edgePalette.top.green * 0.86f + 0.10f).coerceIn(0f, 1f),
-                            blue = (edgePalette.top.blue * 0.86f + 0.11f).coerceIn(0f, 1f),
+                            red = (edgePalette.top.red * 0.84f + 0.06f).coerceIn(0f, 1f),
+                            green = (edgePalette.top.green * 0.84f + 0.06f).coerceIn(0f, 1f),
+                            blue = (edgePalette.top.blue * 0.84f + 0.07f).coerceIn(0f, 1f),
                             alpha = 1f
                         )
                     } else {
                         Color(
-                            red = (edgePalette.top.red * 0.75f + 0.14f).coerceIn(0f, 1f),
-                            green = (edgePalette.top.green * 0.75f + 0.14f).coerceIn(0f, 1f),
-                            blue = (edgePalette.top.blue * 0.75f + 0.16f).coerceIn(0f, 1f),
+                            red = (edgePalette.top.red * 0.68f + 0.05f).coerceIn(0f, 1f),
+                            green = (edgePalette.top.green * 0.68f + 0.05f).coerceIn(0f, 1f),
+                            blue = (edgePalette.top.blue * 0.68f + 0.07f).coerceIn(0f, 1f),
                             alpha = 1f
                         )
                     }
                     val edgeBottomBase = if (isLightCard) {
                         Color(
-                            red = (edgePalette.bottom.red * 0.82f + 0.10f).coerceIn(0f, 1f),
-                            green = (edgePalette.bottom.green * 0.82f + 0.10f).coerceIn(0f, 1f),
-                            blue = (edgePalette.bottom.blue * 0.82f + 0.11f).coerceIn(0f, 1f),
+                            red = (edgePalette.bottom.red * 0.80f + 0.05f).coerceIn(0f, 1f),
+                            green = (edgePalette.bottom.green * 0.80f + 0.05f).coerceIn(0f, 1f),
+                            blue = (edgePalette.bottom.blue * 0.80f + 0.06f).coerceIn(0f, 1f),
                             alpha = 1f
                         )
                     } else {
                         Color(
-                            red = (edgePalette.bottom.red * 0.68f + 0.10f).coerceIn(0f, 1f),
-                            green = (edgePalette.bottom.green * 0.68f + 0.10f).coerceIn(0f, 1f),
-                            blue = (edgePalette.bottom.blue * 0.68f + 0.12f).coerceIn(0f, 1f),
+                            red = (edgePalette.bottom.red * 0.58f + 0.04f).coerceIn(0f, 1f),
+                            green = (edgePalette.bottom.green * 0.58f + 0.04f).coerceIn(0f, 1f),
+                            blue = (edgePalette.bottom.blue * 0.58f + 0.06f).coerceIn(0f, 1f),
                             alpha = 1f
                         )
                     }
                     val bevelHighlight = Color(
-                        red = (edgeTopBase.red * 0.50f + 0.48f).coerceIn(0f, 1f),
-                        green = (edgeTopBase.green * 0.50f + 0.48f).coerceIn(0f, 1f),
-                        blue = (edgeTopBase.blue * 0.50f + 0.50f).coerceIn(0f, 1f),
+                        red = (edgeTopBase.red * 0.78f + 0.20f).coerceIn(0f, 1f),
+                        green = (edgeTopBase.green * 0.78f + 0.20f).coerceIn(0f, 1f),
+                        blue = (edgeTopBase.blue * 0.78f + 0.22f).coerceIn(0f, 1f),
                         alpha = 1f
                     )
                     Quad(isLightCard, edgeTopBase, edgeBottomBase, bevelHighlight)
@@ -476,7 +497,7 @@ fun FlippableCardFace(
                     val t = if (layerCount > 1) layer.toFloat() / (layerCount - 1).toFloat() else 0.5f
                     val zSignedFrac = t - 0.5f // [-0.5f, +0.5f] 围绕卡身中平面对称排布
                     val centerDist = abs(zSignedFrac) * 2f
-                    val depthShade = if (isLightCard) 1f - centerDist * 0.08f else 1f - centerDist * 0.15f
+                    val depthShade = if (isLightCard) 1f - centerDist * 0.08f else 1f - centerDist * 0.16f
                     val midProfile = (1f - centerDist * 0.85f).coerceIn(0f, 1f)
 
                     Box(
@@ -488,15 +509,17 @@ fun FlippableCardFace(
                                 val yawRad = yaw * (PI / 180.0)
                                 val sinY = sin(yawRad).toFloat()
                                 val edgeVis = abs(sinY).coerceIn(0f, 1f)
-                                if (edgeVis <= 0.02f) {
+                                // 微小握持倾角下保持边缘绝对锐利无重影，倾角超过 ~5° 后平滑显露真实物理侧壁厚度
+                                if (edgeVis <= 0.085f) {
                                     alpha = 0f
                                 } else {
                                     cameraDistance = 26f * density
                                     rotationY = yaw
-                                    scaleX = 0.999f
-                                    scaleY = 0.999f
-                                    translationX = zSignedFrac * maxThicknessDp.toPx() * sinY
-                                    alpha = ((edgeVis - 0.02f) / 0.10f).coerceIn(0f, 1f)
+                                    scaleX = 0.9985f
+                                    scaleY = 0.9985f
+                                    // 修正法线方向符号（-z * sinY），使厚度严格显露在面向镜头的近侧边缘而非隐藏远侧
+                                    translationX = -zSignedFrac * maxThicknessDp.toPx() * sinY
+                                    alpha = ((edgeVis - 0.085f) / 0.16f).coerceIn(0f, 1f)
                                     shape = StandardCardShape
                                     clip = true
                                 }
@@ -519,17 +542,17 @@ fun FlippableCardFace(
                                 )
                                 val specBrush = Brush.verticalGradient(
                                     colorStops = arrayOf(
-                                        0.00f to Color.White.copy(alpha = 0.18f),
-                                        0.36f to Color.White.copy(alpha = 0.62f),
+                                        0.00f to Color.White.copy(alpha = 0.10f),
+                                        0.36f to Color.White.copy(alpha = 0.34f),
                                         0.72f to Color.Transparent,
                                         1.00f to Color.Transparent
                                     )
                                 )
                                 onDrawBehind {
                                     val edgeVis = currentEdgeVisibility()
-                                    if (edgeVis <= 0.02f) return@onDrawBehind
+                                    if (edgeVis <= 0.085f) return@onDrawBehind
                                     drawRect(brush = baseEdgeBrush)
-                                    val specAlpha = (midProfile * (0.14f + 0.28f * edgeVis)).coerceIn(0f, 0.42f)
+                                    val specAlpha = (midProfile * (0.06f + 0.24f * edgeVis)).coerceIn(0f, 0.30f)
                                     if (specAlpha > 0.005f) {
                                         drawRect(brush = specBrush, alpha = specAlpha)
                                     }
@@ -547,10 +570,12 @@ fun FlippableCardFace(
                     .graphicsLayer {
                         val yaw = currentTotalRotY()
                         val sinY = sin(yaw * (PI / 180.0)).toFloat()
+                        val edgeVis = abs(sinY).coerceIn(0f, 1f)
+                        val thicknessFade = ((edgeVis - 0.085f) / 0.16f).coerceIn(0f, 1f)
                         val faceZSign = if (isBackAngle(yaw)) -0.5f else 0.5f
                         cameraDistance = 26f * density
                         rotationY = yaw
-                        translationX = faceZSign * maxThicknessDp.toPx() * sinY
+                        translationX = -faceZSign * maxThicknessDp.toPx() * sinY * thicknessFade
                     }
             ) {
                 if (!showingBack) {
@@ -654,7 +679,7 @@ fun CardFaceSurface(
     Surface(
         shape = StandardCardShape,
         color = Color.Transparent,
-        border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.11f)),
+        border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.06f)),
         shadowElevation = elevation,
         modifier = modifier
             .fillMaxWidth()
